@@ -10,6 +10,10 @@ on:
       - 'scripts/master_continuation.py'
       - 'scripts/unified_shadow.py'
       - 'scripts/delivery_journal.py'
+      - 'scripts/balance_diagnostic.py'
+      - 'scripts/holder_state.py'
+      - 'scripts/audit.py'
+      - 'tests/test_balance_diagnostic.py'
       - 'scripts/execution_evidence.py'
       - 'tests/test_execution_evidence.py'
       - 'tests/test_delivery_journal.py'
@@ -97,6 +101,8 @@ jobs:
           python3 -m unittest discover -s source/tests -p test_unified_shadow.py -v
           python3 -m unittest discover -s source/tests -p test_delivery_journal.py -v
           python3 -m unittest discover -s source/tests -p test_execution_evidence.py -v
+          python3 -m unittest discover -s source/tests -p test_balance_diagnostic.py -v
+          python3 -m unittest discover -s source/tests -p test_holder_state.py -v
           python3 -m unittest discover -s source/tests -p test_live_pipeline.py -v
           python3 -u source/scripts/live_pipeline.py --store store --report pipeline-report/status.json
       - uses: actions/upload-artifact@v4

@@ -79,3 +79,7 @@ First journal verified in run 46159846272, 47,638 postings, 623 distributions, d
 ### Execution observation proof
 
 Genesis 46160884988 closed 11/11 remaining focused historical inbound messages in first round, ending with 68 outgoing and one inbound historical gap, 12 missing primary hashes. Prior ledger run preceded this backfill. New execution_evidence.py captures raw exact transaction pairs for unresolved execution cases, binds normalized equality to saved chain and reports execution status without inferring token balance changes or refunds. Existing ledger rules unchanged; no new proof of complete accounting. Need fresh replay incorporating the later genesis checkpoint, verify execution evidence and actual state before classifying failures/bounces.
+
+### Historical graph closure and wallet-net diagnostics
+
+At anchor 1795796649 all 1,313 linked candidate chains complete, all 23,333 primary hashes matched, zero historical internal frontier; combined journal no negative partial nets. Global block completeness, code/owner persistence and actual balance verification remain open. Extend existing independent holder snapshot with per-wallet census and compare to exact journal nets, separately timestamped and cursor-scoped. No claim that observed differences are ledger errors or that matches certify historical balances. No public projection change.

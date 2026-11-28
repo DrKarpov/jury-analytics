@@ -21,7 +21,7 @@ STAGES=(
     ('master','master_continuation.py',('--seconds','55'),80,
      'master/status.json',('master',),('pending_receipts',)),
     ('unified','unified_shadow.py',('--limit','6','--seconds','40'),100,
-     'unified-status.json',('peer-accounts','unified-status.json','unified-frontier.json','unified-pending.json','ledger-status.json','ledger-repair.json','execution-observations','execution-status.json','execution-pending.json'),('peer_pending_failures','master_roots_without_rows')),
+     'unified-status.json',('peer-accounts','unified-status.json','unified-frontier.json','unified-pending.json','ledger-status.json','ledger-repair.json','execution-observations','execution-status.json','execution-pending.json','balance-diagnostic.json'),('peer_pending_failures','master_roots_without_rows')),
 )
 
 def require(ok,message):
@@ -100,6 +100,10 @@ def execute(store,report,runner=subprocess.run):
                         and execution['repair_digest']==repair['digest'] and execution['cold_replay_equal']
                         and execution['candidate_message_observations']==repair['route_counts'].get('inspect_raw_execution_and_state',0),
                         'execution evidence dependency mismatch')
+                balance=checked(read(folder/'balance-diagnostic.json'))
+                require(balance['master_digest']==md and balance['target_timestamp']==target
+                        and balance['ledger_digest']==ledger['digest'] and balance['digest']==status['balance_diagnostic_digest'],
+                        'balance diagnostic dependency mismatch')
             reasons=classify(name,status,failures)
             runner(['bash',str(HERE/'checkpoint.sh'),str(store),'Checkpoint shadow pipeline: '+name,
                     *['continuation/v1/'+x for x in paths]],check=True,timeout=35)

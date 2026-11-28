@@ -46,3 +46,12 @@ class HolderStateTests(unittest.TestCase):
         self.assertEqual(evidence(self.p,'new',now=104)[0]['observed_at'],103)
         refresh(self.p,lambda:{**observation(),'started_at':86401,'observed_at':86402})
         self.assertEqual(len(list(archive.parent.glob('*.json'))),2)
+
+    def test_wallet_census_validation_and_public_owner_compatibility(self):
+        w='0:'+'2'*64
+        h={**observation(),'wallets':[{'wallet':w,'owner':A,'balance_raw':'10'}]}
+        self.assertEqual(refresh(self.p,lambda:h)['status'],'observations_match')
+        self.assertEqual(read(self.p/'holders/latest.json')['observation']['wallets'],h['wallets'])
+        self.assertNotIn('wallets',evidence(self.p,'new',now=102)[0])
+        invalid={**h,'wallets':[{'wallet':w,'owner':A,'balance_raw':'9'}]}
+        self.assertEqual(refresh(self.p,lambda:invalid)['status'],'unavailable_or_mismatch')

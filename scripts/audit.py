@@ -117,6 +117,7 @@ def holder_snapshot(center=request, alternate=tonapi_request):
         'decimals': decimals,
         'wallet_count': len(first),
         'owner_count': len(owners),
+        'wallets': [{'wallet':w,'owner':o,'balance_raw':str(b)} for w,(o,b) in sorted(first.items())],
         'owners': [
             {'owner': owner, 'balance_raw': str(balance)}
             for owner, balance in sorted(owners.items(), key=lambda row: (-row[1], row[0]))
