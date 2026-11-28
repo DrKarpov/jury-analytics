@@ -115,12 +115,14 @@ def run(store,projection,observed,cutoff):
     reversed_projection={**projection,'events':list(reversed(projection['events']))}
     require(result==bind(reversed_projection,observed,reversed(rows),reversed(events),current,audits,cutoff),
             'economic claim binding replay order differs')
+    from direct_transfer_adapter import run as raw_direct_transfer
+    raw_direct=raw_direct_transfer(store,result['records'],h,observed)
     result_digest=digest(result)
     compact={k:v for k,v in result.items() if k not in ('records','unbound_indexed_transactions','unbound_claim_ids')}
     # Full deterministic mapping can be regenerated; avoid a large mutable
     # derived file in the Git evidence store. Persist exact scope and digests.
     return {**compact,'history_head':h.head,'projection_digest':digest(projection),
-            'result_digest':result_digest,'movement_mapping_digest':digest(result['records']),
+            'raw_direct_transfer':raw_direct,'result_digest':result_digest,'movement_mapping_digest':digest(result['records']),
             'unbound_index_digest':digest(result['unbound_indexed_transactions']),
             'unbound_claim_digest':digest(result['unbound_claim_ids']),
             'reverse_replay_equal':True,

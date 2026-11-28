@@ -99,3 +99,7 @@ At anchor 1795796649 all 1,313 linked candidate chains complete, all 23,333 prim
 ### Economic migration vertical slice (claim binding)
 
 46166490989 confirms holder-discovered receipt linked, zero positive holder addresses outside journal, 564/574 observed balance matches. First economic bridge replays legacy corrected primary history and exact current trace revision audits and binds claims to unique canonical delivery using tx hash/LT/time/amount/abort, with duplicate/conflict/unresolved gates and source request corroboration. This is a migration census, not a raw protocol adapter or verified economic label. Same historical/live rule and reverse-order parity. No public metrics promoted; remaining acquisition, identity, common boundary, raw settlement adapters and autonomous acceptance still open.
+
+### First raw economic adapter
+
+46167108782 binds all 23,636 paired deliveries to index endpoints and 11,155/11,163 existing claims, leaving 12,481 deliveries unclassified and 19 index rows unbound. Raw direct-transfer adapter now checks exact causal root/transfer/delivery, compared endpoint rows and bounded auxiliary notification/excess shape. Unknown or compound cases stay unresolved; proof does not establish owner continuity or verified trade/PnL. Immutable rule/input-scoped raw observations, same replay logic historical/live. Dominant DEX settlement adapters and live/common-boundary acceptance remain open.

@@ -11,6 +11,8 @@ on:
       - 'scripts/unified_shadow.py'
       - 'scripts/delivery_journal.py'
       - 'scripts/economic_bridge.py'
+      - 'scripts/direct_transfer_adapter.py'
+      - 'tests/test_direct_transfer_adapter.py'
       - 'tests/test_economic_bridge.py'
       - 'scripts/balance_diagnostic.py'
       - 'scripts/holder_discovery.py'
@@ -105,6 +107,7 @@ jobs:
           python3 -m unittest discover -s source/tests -p test_unified_shadow.py -v
           python3 -m unittest discover -s source/tests -p test_delivery_journal.py -v
           python3 -m unittest discover -s source/tests -p test_economic_bridge.py -v
+          python3 -m unittest discover -s source/tests -p test_direct_transfer_adapter.py -v
           python3 -m unittest discover -s source/tests -p test_execution_evidence.py -v
           python3 -m unittest discover -s source/tests -p test_balance_diagnostic.py -v
           python3 -m unittest discover -s source/tests -p test_holder_discovery.py -v
