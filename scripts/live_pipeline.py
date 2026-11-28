@@ -20,8 +20,8 @@ STAGES=(
      'peer-status.json',('peer-prefixes','peer-status.json','peer-pending.json'),('pending_failure_peers',)),
     ('master','master_continuation.py',('--seconds','55'),80,
      'master/status.json',('master',),('pending_receipts',)),
-    ('unified','unified_shadow.py',('--limit','6','--seconds','40'),130,
-     'unified-status.json',('peer-accounts','unified-status.json','unified-frontier.json','unified-pending.json','ledger-status.json','ledger-repair.json','execution-observations','execution-status.json','execution-pending.json','balance-diagnostic.json','holder-candidates','holder-prefixes','holder-accounts','holder-discovery-status.json','holder-discovery-pending.json','holder-cursor-pending.json'),('peer_pending_failures','master_roots_without_rows')),
+    ('unified','unified_shadow.py',('--limit','6','--seconds','40'),155,
+     'unified-status.json',('peer-accounts','unified-status.json','unified-frontier.json','unified-pending.json','ledger-status.json','ledger-repair.json','execution-observations','execution-status.json','execution-pending.json','balance-diagnostic.json','holder-candidates','holder-prefixes','holder-accounts','holder-discovery-status.json','holder-discovery-pending.json','holder-cursor-pending.json','economic-status.json'),('peer_pending_failures','master_roots_without_rows')),
 )
 
 def require(ok,message):
@@ -109,6 +109,12 @@ def execute(store,report,runner=subprocess.run):
                         and discovery['digest']==status['holder_discovery_digest']
                         and discovery['projection_digest']==status['projection_digest']
                         and discovery['cold_replay_equal'],'holder discovery dependency mismatch')
+                economic=checked(read(folder/'economic-status.json'))
+                require(economic['master_digest']==md and economic['target_timestamp']==target
+                        and economic['ledger_digest']==ledger['digest'] and economic['digest']==status['economic_digest']
+                        and economic['projection_digest']==status['projection_digest']
+                        and economic['movement_count']==ledger['combined']['paired_internal_deliveries']
+                        and economic['reverse_replay_equal'],'economic claim binding dependency mismatch')
             reasons=classify(name,status,failures)
             runner(['bash',str(HERE/'checkpoint.sh'),str(store),'Checkpoint shadow pipeline: '+name,
                     *['continuation/v1/'+x for x in paths]],check=True,timeout=35)

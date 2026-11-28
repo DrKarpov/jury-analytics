@@ -8,6 +8,7 @@ from collections import Counter
 from functools import partial
 from pathlib import Path
 from canonical_movements import Observations
+from economic_bridge import run as economic_bridge
 from holder_discovery import run as holder_discovery
 from balance_diagnostic import run as balance_diagnostic
 from execution_evidence import capture as capture_execution
@@ -215,6 +216,10 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
                     **balance_diagnostic(store,journal,states,cursors,all_peer_cursors,set(included)|set(holder_included),ANCHOR,target)})
     publish(balance,folder/'balance-diagnostic.json')
     print('BALANCE DIAGNOSTIC',json.dumps({k:v for k,v in balance.items() if k!='discrepancies'},sort_keys=True),flush=True)
+    economic=signed({'version':1,'master_digest':md,'target_timestamp':target,
+                     'ledger_digest':ledger_record['digest'],**economic_bridge(store,after,obs.rows,target)})
+    publish(economic,folder/'economic-status.json')
+    print('ECONOMIC BRIDGE',json.dumps({k:v for k,v in economic.items() if k!='unbound_movement_examples'},sort_keys=True),flush=True)
     publish(ledger_record,folder/'ledger-status.json')
     print('LEDGER REPAIR',json.dumps({'routes':plan['route_counts'],'negative_accounts':len(plan['negative_net_accounts']),
           'negative_accounts_without_local_unresolved':plan['negative_accounts_without_local_unresolved']},sort_keys=True),flush=True)
@@ -242,7 +247,7 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
              'master_new_roots':len(master_roots-roots),'master_roots_without_rows':len(new_root_without_rows),
              'master_receipts_after_target':pending_after_target,'unified_frontier_edges':len(edges),
              'unified_frontier_peers':len({e['peer'] for e in edges}),
-             'frontier_digest':peer_record['digest'],'projection_digest':digest(after),'ledger_digest':ledger_record['digest'],'ledger_repair_digest':repair_record['digest'],'execution_digest':execution_record['digest'],'balance_diagnostic_digest':balance['digest'],'holder_discovery_digest':holder_record['digest'],
+             'frontier_digest':peer_record['digest'],'projection_digest':digest(after),'ledger_digest':ledger_record['digest'],'ledger_repair_digest':repair_record['digest'],'execution_digest':execution_record['digest'],'balance_diagnostic_digest':balance['digest'],'holder_discovery_digest':holder_record['digest'],'economic_digest':economic['digest'],
              'cold_replay_equal':True,'stop_reason':stop,
              'scope':'unified shadow replay of compared account prefixes and master discovery roots; no isolated counterpart rows, common block completeness, historical owner continuity, balance or trade proof'}
     publish(signed({**summary,'included_wallets':included,'master_roots_without_rows_addresses':sorted(new_root_without_rows)}),folder/'unified-status.json')

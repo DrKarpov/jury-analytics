@@ -95,3 +95,7 @@ At anchor 1795796649 all 1,313 linked candidate chains complete, all 23,333 prim
 ### Census-nominated sender dependencies
 
 46165578576 verified holder-nominated full prefix and initial identity, but no graph linkage yet; its 1 JURY inbound receipt points to a known historical wallet with no continuation cursor. Revalidate original raw prefix and cursor, nominate exact missing eligible senders in existing closure lane, distinguish already observed, covered-without-match and unknown senders. No inferred movement or root. This is acquisition feedback, not global completeness or balance certification.
+
+### Economic migration vertical slice (claim binding)
+
+46166490989 confirms holder-discovered receipt linked, zero positive holder addresses outside journal, 564/574 observed balance matches. First economic bridge replays legacy corrected primary history and exact current trace revision audits and binds claims to unique canonical delivery using tx hash/LT/time/amount/abort, with duplicate/conflict/unresolved gates and source request corroboration. This is a migration census, not a raw protocol adapter or verified economic label. Same historical/live rule and reverse-order parity. No public metrics promoted; remaining acquisition, identity, common boundary, raw settlement adapters and autonomous acceptance still open.
