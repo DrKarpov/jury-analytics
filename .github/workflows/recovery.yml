@@ -11,6 +11,8 @@ on:
       - 'scripts/unified_shadow.py'
       - 'scripts/delivery_journal.py'
       - 'scripts/balance_diagnostic.py'
+      - 'scripts/holder_discovery.py'
+      - 'tests/test_holder_discovery.py'
       - 'scripts/holder_state.py'
       - 'scripts/audit.py'
       - 'tests/test_balance_diagnostic.py'
@@ -102,6 +104,7 @@ jobs:
           python3 -m unittest discover -s source/tests -p test_delivery_journal.py -v
           python3 -m unittest discover -s source/tests -p test_execution_evidence.py -v
           python3 -m unittest discover -s source/tests -p test_balance_diagnostic.py -v
+          python3 -m unittest discover -s source/tests -p test_holder_discovery.py -v
           python3 -m unittest discover -s source/tests -p test_holder_state.py -v
           python3 -m unittest discover -s source/tests -p test_live_pipeline.py -v
           python3 -u source/scripts/live_pipeline.py --store store --report pipeline-report/status.json

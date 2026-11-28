@@ -20,8 +20,8 @@ STAGES=(
      'peer-status.json',('peer-prefixes','peer-status.json','peer-pending.json'),('pending_failure_peers',)),
     ('master','master_continuation.py',('--seconds','55'),80,
      'master/status.json',('master',),('pending_receipts',)),
-    ('unified','unified_shadow.py',('--limit','6','--seconds','40'),100,
-     'unified-status.json',('peer-accounts','unified-status.json','unified-frontier.json','unified-pending.json','ledger-status.json','ledger-repair.json','execution-observations','execution-status.json','execution-pending.json','balance-diagnostic.json'),('peer_pending_failures','master_roots_without_rows')),
+    ('unified','unified_shadow.py',('--limit','6','--seconds','40'),130,
+     'unified-status.json',('peer-accounts','unified-status.json','unified-frontier.json','unified-pending.json','ledger-status.json','ledger-repair.json','execution-observations','execution-status.json','execution-pending.json','balance-diagnostic.json','holder-candidates','holder-prefixes','holder-accounts','holder-discovery-status.json','holder-discovery-pending.json','holder-cursor-pending.json'),('peer_pending_failures','master_roots_without_rows')),
 )
 
 def require(ok,message):
@@ -104,6 +104,11 @@ def execute(store,report,runner=subprocess.run):
                 require(balance['master_digest']==md and balance['target_timestamp']==target
                         and balance['ledger_digest']==ledger['digest'] and balance['digest']==status['balance_diagnostic_digest'],
                         'balance diagnostic dependency mismatch')
+                discovery=checked(read(folder/'holder-discovery-status.json'))
+                require(discovery['master_digest']==md and discovery['target_timestamp']==target
+                        and discovery['digest']==status['holder_discovery_digest']
+                        and discovery['projection_digest']==status['projection_digest']
+                        and discovery['cold_replay_equal'],'holder discovery dependency mismatch')
             reasons=classify(name,status,failures)
             runner(['bash',str(HERE/'checkpoint.sh'),str(store),'Checkpoint shadow pipeline: '+name,
                     *['continuation/v1/'+x for x in paths]],check=True,timeout=35)

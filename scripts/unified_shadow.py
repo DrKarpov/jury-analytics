@@ -8,6 +8,7 @@ from collections import Counter
 from functools import partial
 from pathlib import Path
 from canonical_movements import Observations
+from holder_discovery import run as holder_discovery
 from balance_diagnostic import run as balance_diagnostic
 from execution_evidence import capture as capture_execution
 from delivery_journal import build as build_journal,compact as compact_journal,preserve as preserve_journal,repair_plan
@@ -88,6 +89,12 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
     # replay; only those ending after anchor can use the existing post-anchor
     # cursor without skipping pre-anchor rows. Never shift an old base head.
     bases={w:s for w,s in prefixes.items() if identity(s)[0] is not None}
+    holder_bases,holder_summary=holder_discovery(store,folder,md,target,set(states)|set(bases),center,alternate)
+    # Separate cursor namespace preserves the immutable base digest if a
+    # holder candidate later also acquires a counterpart-pinned prefix.
+    holder_live={w:s for w,s in holder_bases.items() if s['tip']['time']>ANCHOR}
+    holder_dir=folder/'holder-accounts'
+    holder_cursors=load(holder_dir,holder_live,set(holder_live),md)
     live={w:s for w,s in bases.items() if s['tip']['time']>ANCHOR}
     peer_dir=folder/'peer-accounts'
     peer_cursors=load(peer_dir,live,set(live),md)
@@ -124,6 +131,35 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
     restored=load(peer_dir,live,set(live),md)
     require(restored==peer_cursors,'peer continuation cold replay differs')
     included,conflicts=add_peers(obs,bases,restored)
+    # Share the bounded peer refresh budget. Existing holder cursors retain
+    # their original bases even when the same wallet enters another source.
+    holder_attempts=holder_written=0
+    holder_pending=folder/'holder-cursor-pending.json'
+    old_holder=checked(read(holder_pending)) if holder_pending.exists() else {'master_digest':md,'failures':{}}
+    require(old_holder['master_digest']==md and set(old_holder['failures'])<=set(holder_live),'holder cursor pending mismatch')
+    hf=dict(old_holder['failures'])
+    def hc(w):return holder_cursors[w] if w in holder_cursors else cursor(holder_live[w])
+    holder_todo=sorted((w for w in holder_live if next_target(hc(w),target) is not None and now-hf.get(w,{}).get('at',0)>=600),
+                       key=lambda w:(hc(w)['tip_reached'],hc(w)['last_observed_at'],w))
+    for w in holder_todo[:max(0,limit-attempted)]:
+        if time.monotonic()>=deadline:break
+        c=hc(w);holder_attempts+=1
+        try:
+            rec,rows,complete=capture(w,c['prefix'],md,next_target(c,target),center,alternate)
+            rec=signed({**{k:v for k,v in rec.items() if k!='digest'},'observed_at':int(time.time())})
+            advanced=apply(c,rec,w,md)
+            require(len(advanced['new_rows'])-len(c['new_rows'])==len(rows) and advanced['tip_reached']==complete,'holder cursor replay differs')
+        except (OSError,ValueError,KeyError,TypeError,AttributeError,IndexError) as e:
+            hf[w]={'at':int(time.time()),'reason':type(e).__name__+': '+str(e)[:180]}
+            if isinstance(e,OSError) and getattr(e,'code',None)!=404:break
+            continue
+        path=holder_dir/key(w)/f"page-{c['pages']:08d}.json"
+        require(not path.exists(),'holder cursor page exists')
+        path.parent.mkdir(parents=True,exist_ok=True);publish(rec,path)
+        holder_cursors[w]=advanced;holder_written+=1;hf.pop(w,None)
+    require(load(holder_dir,holder_live,set(holder_live),md)==holder_cursors,'holder cursor cold replay differs')
+    holder_included,holder_conflicts=add_peers(obs,holder_bases,holder_cursors)
+    publish(signed({'master_digest':md,'failures':hf}),holder_pending)
     master_dir=folder/'master'
     master_status=checked(read(master_dir/'status.json'))
     require(master_status['master_digest']==md and master_status['target_timestamp']==target,'master continuation stale')
@@ -146,6 +182,14 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
     all_roots=roots|master_roots
     after=obs.project(all_roots);assert_preserved(before,after)
     journal=build_journal(obs,all_roots,all_emissions,all_receipts,target)
+    holder_linked=[w for w in holder_included if w in journal['wallet_net_raw']]
+    holder_record=signed({**holder_summary,'included_prefixes':len(holder_included),
+                           'linked_prefixes':len(holder_linked),'linked_wallets':holder_linked,
+                           'projection_conflicts':holder_conflicts,'cursor_attempts':holder_attempts,
+                           'cursor_new_envelopes':holder_written,'cursor_pending_failures':len(hf),
+                           'cursor_count':len(holder_cursors),'projection_digest':digest(after)})
+    publish(holder_record,folder/'holder-discovery-status.json')
+    print('HOLDER DISCOVERY',json.dumps(holder_record,sort_keys=True),flush=True)
     preserve_journal(historical_journal,journal)
     replay_obs=Observations();items=list(obs.rows.values())
     replay_obs.ingest(reversed(items));replay_obs.ingest(items)
@@ -157,7 +201,8 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
                           'historical':compact_journal(historical_journal),'combined':compact_journal(journal),
                           'historical_postings_preserved':True,'duplicate_reverse_replay_equal':True,
                           'scope':'shadow delivery journal; no verified balances, supply, trade labels or PnL'})
-    plan=repair_plan(journal,obs,ANCHOR,states,cursors,restored,proofs)
+    all_peer_cursors={**restored,**holder_cursors}
+    plan=repair_plan(journal,obs,ANCHOR,states,cursors,all_peer_cursors,proofs)
     require(len(plan['tasks'])==len(journal['unresolved']),'ledger repair census mismatch')
     repair_record=signed({'version':1,'anchor':ANCHOR,'master_digest':md,'target_timestamp':target,
                           'ledger_digest':ledger_record['digest'],**plan})
@@ -167,7 +212,7 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
     print('EXECUTION EVIDENCE',json.dumps(execution_record,sort_keys=True),flush=True)
     publish(repair_record,folder/'ledger-repair.json')
     balance=signed({'version':1,'master_digest':md,'target_timestamp':target,'ledger_digest':ledger_record['digest'],
-                    **balance_diagnostic(store,journal,states,cursors,restored,included,ANCHOR,target)})
+                    **balance_diagnostic(store,journal,states,cursors,all_peer_cursors,set(included)|set(holder_included),ANCHOR,target)})
     publish(balance,folder/'balance-diagnostic.json')
     print('BALANCE DIAGNOSTIC',json.dumps({k:v for k,v in balance.items() if k!='discrepancies'},sort_keys=True),flush=True)
     publish(ledger_record,folder/'ledger-status.json')
@@ -197,7 +242,7 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
              'master_new_roots':len(master_roots-roots),'master_roots_without_rows':len(new_root_without_rows),
              'master_receipts_after_target':pending_after_target,'unified_frontier_edges':len(edges),
              'unified_frontier_peers':len({e['peer'] for e in edges}),
-             'frontier_digest':peer_record['digest'],'projection_digest':digest(after),'ledger_digest':ledger_record['digest'],'ledger_repair_digest':repair_record['digest'],'execution_digest':execution_record['digest'],'balance_diagnostic_digest':balance['digest'],
+             'frontier_digest':peer_record['digest'],'projection_digest':digest(after),'ledger_digest':ledger_record['digest'],'ledger_repair_digest':repair_record['digest'],'execution_digest':execution_record['digest'],'balance_diagnostic_digest':balance['digest'],'holder_discovery_digest':holder_record['digest'],
              'cold_replay_equal':True,'stop_reason':stop,
              'scope':'unified shadow replay of compared account prefixes and master discovery roots; no isolated counterpart rows, common block completeness, historical owner continuity, balance or trade proof'}
     publish(signed({**summary,'included_wallets':included,'master_roots_without_rows_addresses':sorted(new_root_without_rows)}),folder/'unified-status.json')
