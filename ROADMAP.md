@@ -28,3 +28,7 @@ JURY master `Ef-_fgHqEczCswLpnBEoIvgyruJUvn_QDt5QRjecY8w3lr2i`, 9 decimals. Эм
 ## Как обновлять статус
 
 После каждого существенного результата сверять `data/update-status.json`, `data/genesis/v1/status.json`, `data/genesis/v1/wallet-history/status.json`, `data/genesis/v1/wallet-history/reconciliation.json`, `data/arbitrage/v1/status.json`, `data/audit-status.json`, актуальные логи current-audit и Pages. Источники должны соответствовать своим cutoff; не суммировать данные разных областей как одну метрику. Отмечать выполненный шаг и следующий конкретный блокер в PROGRESS.md. Не писать «100%» для всей истории без доказательства.
+
+## Передача между сессиями и организация разработки
+
+[HANDOFF.md](HANDOFF.md) — краткий актуальный вход с pinned evidence и предложенным порядком крупных рабочих пакетов. Перед продолжением обязательно проверить новые refs и Actions. Избегать чрезмерного дробления на отдельные малые коммиты; объединять связанные реализации и тесты. Ни один критерий приёмки выше не отменяется. Не выдавать диагностический этап за production readiness.
