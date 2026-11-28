@@ -8,6 +8,8 @@ from collections import Counter
 from functools import partial
 from pathlib import Path
 from canonical_movements import Observations
+from balance_diagnostic import previous_discrepancies
+from delivery_journal import signed_delta
 from continuation_shadow import capture,replay,require
 from genesis_checkpoint import ANCHOR,checked,signed,validate_master,validate_receipt
 from indexer import digest,integer,publish
@@ -60,7 +62,7 @@ def next_target(current,target):
     if not current['tip_reached']:return current['target']
     return target if target>current['target'] else None
 
-def select_accounts(eligible,states,cursors,failures,target,now,limit,weights=None,negative_focus=None):
+def select_accounts(eligible,states,cursors,failures,target,now,limit,weights=None,negative_focus=None,balance_focus=None):
     # Separate discovery from refresh: a growing historical frontier must
     # never monopolize every slot while already-observed wallets become stale.
     def priority(w):
@@ -75,6 +77,14 @@ def select_accounts(eligible,states,cursors,failures,target,now,limit,weights=No
     focused=sorted((w for w in todo if weights.get(w,0)>0 or negative_focus.get(w,0)>0),
                    key=lambda w:(priority(w)[0],-negative_focus.get(w,0),-weights.get(w,0),priority(w)[1],w))[:limit//2]
     todo=[w for w in todo if w not in focused]
+    # Keep at least a third of the original budget for ordinary refresh/
+    # discovery; discrepancy hints compete only for the remaining slots.
+    balance_focus=balance_focus or {}
+    reserve=min(limit//3,max(0,limit-len(focused)-(limit+2)//3))
+    balance_selected=sorted((w for w in todo if balance_focus.get(w,0)>0),
+                            key=lambda w:(priority(w)[0],-balance_focus[w],priority(w)[1],w))[:reserve]
+    focused+=balance_selected
+    todo=[w for w in todo if w not in balance_selected]
     limit-=len(focused)
     if not limit:return focused
     refresh=[w for w in todo if w in cursors]
@@ -129,6 +139,20 @@ def live_negative_focus(hints,cursors,eligible,target):
         focus[w]+=1
     return focus
 
+def balance_priority(rows,stamp,cursors,eligible,target):
+    # A discrepancy is not a balance error. Stop chasing a stale hint when
+    # the known wallet has already been observed through its snapshot time.
+    if stamp is None:return {}
+    desired=min(stamp,target)
+    focus={}
+    for x in rows:
+        w=x['wallet']
+        if w not in eligible:continue
+        c=cursors.get(w)
+        if c and c['tip_reached'] and c['target']>=desired:continue
+        focus[w]=abs(signed_delta(x['difference_raw']))
+    return focus
+
 def run(store,center=request,alternate=tonapi_request,limit=12,seconds=90):
     require(1<=limit<=30 and 1<=seconds<=180,'invalid continuation budget')
     g=store/'genesis'/'v1';master=read(g/'master.json');md=master['digest'];messages=validate_master(master)
@@ -154,7 +178,10 @@ def run(store,center=request,alternate=tonapi_request,limit=12,seconds=90):
     weights=Counter(e['peer'] for e in current_frontier['edges'] if e['peer'] in eligible)
     hints=negative_inbound_hints(store,md)
     negative_focus=live_negative_focus(hints,cursors,eligible,target)
-    todo=select_accounts(eligible,states,cursors,failures,target,now,limit,weights,negative_focus)
+    balance_rows,balance_stamp=previous_discrepancies(store,md,target)
+    balance_focus=balance_priority(balance_rows,balance_stamp,cursors,eligible,target)
+    todo=select_accounts(eligible,states,cursors,failures,target,now,limit,weights,negative_focus,balance_focus)
+    balance_selected=sum(w in balance_focus for w in todo)
     focused_selected=sum(bool(weights.get(w)) for w in todo)
     negative_selected=sum(bool(negative_focus.get(w)) for w in todo)
     prior_frontier={(e['side'],e['message']) for e in current_frontier['edges']}
@@ -213,6 +240,10 @@ def run(store,center=request,alternate=tonapi_request,limit=12,seconds=90):
         'attempted_this_run':attempted,'envelopes_this_run':written,'new_rows_this_run':new_count,
         'frontier_priority_candidate_accounts':len(weights),'selected_accounts_with_frontier_messages':focused_selected,
         'negative_net_inbound_priority_accounts':len(negative_focus),'selected_negative_net_inbound_accounts':negative_selected,
+        'balance_hint_observed_at':balance_stamp,'balance_priority_candidate_accounts':len(balance_focus),
+        'selected_balance_priority_accounts':balance_selected,
+        'balance_hint_wallets_outside_regular_eligible':sum(x['wallet'] not in eligible for x in balance_rows),
+        'balance_priority_accounts_covered_through_hint':sum(w in restored and restored[w]['tip_reached'] and restored[w]['target']>=balance_stamp for w in balance_focus),
         'prior_frontier_edges_closed':len(prior_frontier-next_frontier),'new_frontier_edges':len(next_frontier-prior_frontier),
         'replayed_previous_envelopes':previous_envelopes,'resumed_accounts_this_run':resumed,
         'resumed_rows_this_run':resumed_rows,'new_accounts_this_run':written-resumed,

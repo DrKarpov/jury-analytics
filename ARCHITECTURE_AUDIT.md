@@ -83,3 +83,7 @@ Genesis 46160884988 closed 11/11 remaining focused historical inbound messages i
 ### Historical graph closure and wallet-net diagnostics
 
 At anchor 1795796649 all 1,313 linked candidate chains complete, all 23,333 primary hashes matched, zero historical internal frontier; combined journal no negative partial nets. Global block completeness, code/owner persistence and actual balance verification remain open. Extend existing independent holder snapshot with per-wallet census and compare to exact journal nets, separately timestamped and cursor-scoped. No claim that observed differences are ledger errors or that matches certify historical balances. No public projection change.
+
+### Wallet-net diagnostic feedback
+
+46164734516: 549/574 positive wallet net matches,35 distinct-scope discrepancies,33 without cursor at journal target,13/13 aborted requests reobserved. Prior digest-bound discrepancy hints now compete for remaining bounded focus capacity, never replace ordinary discovery or infer accounting adjustments. Unknown positive holder requires separate identity/prefix discovery; equal totals or mismatched timestamps cannot certify balances. Full live coverage and finalized block boundary remain open.

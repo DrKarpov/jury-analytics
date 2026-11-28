@@ -1,7 +1,7 @@
 import sys,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from balance_diagnostic import compare_nets,coverage_targets
+from balance_diagnostic import compare_nets,coverage_targets,previous_discrepancies
 from genesis_checkpoint import signed
 from indexer import MASTER
 A='0:'+'a'*64
@@ -26,3 +26,23 @@ class BalanceDiagnosticTests(unittest.TestCase):
     def test_no_coverage_credit_for_unfinished_or_excluded_peer(self):
         self.assertEqual(coverage_targets({A:{'complete':True,'rows':[1]}},{A:{'tip_reached':False,'target':10}},
             {B:{'tip_reached':True,'target':12},C:{'tip_reached':True,'target':15}},[B],5),{A:5,B:12})
+
+    def test_previous_diagnostic_binding_and_stale_status(self):
+        import tempfile
+        from indexer import publish
+        with tempfile.TemporaryDirectory() as d:
+            store=Path(d);folder=store/'continuation'/'v1';folder.mkdir(parents=True)
+            r=record();x=compare_nets({A:'6',C:'4'},{A:99},r,{'last_valid_digest':r['digest'],'status':'observations_match'},99)
+            ledger=signed({'master_digest':'md','target_timestamp':99})
+            balance=signed({**x,'master_digest':'md','target_timestamp':99,'ledger_digest':ledger['digest']})
+            unified=signed({'master_digest':'md','target_timestamp':99,'ledger_digest':ledger['digest'],
+                            'balance_diagnostic_digest':balance['digest']})
+            for name,value in [('ledger-status.json',ledger),('balance-diagnostic.json',balance),('unified-status.json',unified)]:
+                publish(value,folder/name)
+            hints,stamp=previous_discrepancies(store,'md',110)
+            self.assertEqual(stamp,105)
+            self.assertEqual(len(hints),2)
+            with self.assertRaisesRegex(ValueError,'identity mismatch'):
+                previous_discrepancies(store,'wrong',110)
+            with self.assertRaisesRegex(ValueError,'identity mismatch'):
+                previous_discrepancies(store,'md',98)

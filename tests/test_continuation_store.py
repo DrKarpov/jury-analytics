@@ -2,7 +2,7 @@ import sys,unittest
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from continuation_store import cursor,apply,next_target,select_accounts,post_anchor_frontier,live_negative_focus
+from continuation_store import cursor,apply,next_target,select_accounts,post_anchor_frontier,live_negative_focus,balance_priority
 from genesis_checkpoint import ANCHOR
 
 W='0:'+'ab'*32
@@ -85,3 +85,18 @@ class PersistentContinuationTests(unittest.TestCase):
         self.assertEqual(focus,{'need':1})
         states={w:{'rows':[{'time':ANCHOR}]} for w in eligible}
         self.assertEqual(select_accounts(eligible,states,cursors,{},target,1200,2,{'old':100},focus)[0],'need')
+
+    def test_balance_priority_reserves_ordinary_slots_and_ignores_covered_hint(self):
+        target=ANCHOR+1000
+        rows=[{'wallet':'balance','difference_raw':'-10'},{'wallet':'covered','difference_raw':'90'},
+              {'wallet':'foreign','difference_raw':'1000'}]
+        cursors={'covered':{'target':target-10,'tip_reached':True,'last_observed_at':1,'pages':1}}
+        eligible={'covered','balance','edge1','edge2','edge3','ordinary1','ordinary2'}
+        focus=balance_priority(rows,target-20,cursors,eligible,target)
+        self.assertEqual(focus,{'balance':10})
+        states={w:{'rows':[{'time':ANCHOR}]} for w in eligible}
+        selected=select_accounts(eligible,states,cursors,{},target,1200,6,
+                                 {'edge1':3,'edge2':2,'edge3':1},{},focus)
+        self.assertEqual(selected[:4],['edge1','edge2','edge3','balance'])
+        self.assertEqual(len(selected),6)
+        self.assertTrue(any(w.startswith('ordinary') for w in selected))

@@ -7,6 +7,7 @@ from collections import Counter
 from continuation_shadow import require
 from delivery_journal import signed_delta
 from holder_state import validate
+from genesis_checkpoint import checked
 from indexer import digest,integer
 from recovery import read
 
@@ -62,3 +63,28 @@ def run(store,journal,states,regular,peer,included,anchor,cutoff):
     hstatus=read(status) if status.exists() else {}
     targets=coverage_targets(states,regular,peer,included,anchor)
     return compare_nets(journal['wallet_net_raw'],targets,record,hstatus,cutoff)
+
+def previous_discrepancies(store,md,target):
+    """Read a coherent previous diagnostic strictly as acquisition hints."""
+    folder=store/'continuation'/'v1'
+    paths=[folder/x for x in ('balance-diagnostic.json','ledger-status.json','unified-status.json')]
+    if not all(p.exists() for p in paths):return [],None
+    balance,ledger,unified=(checked(read(p)) for p in paths)
+    require(balance['master_digest']==ledger['master_digest']==unified['master_digest']==md
+            and balance['ledger_digest']==ledger['digest']==unified['ledger_digest']
+            and balance['digest']==unified['balance_diagnostic_digest']
+            and balance['target_timestamp']==ledger['target_timestamp']==unified['target_timestamp']
+            and balance['target_timestamp']<=target,'balance priority evidence identity mismatch')
+    if balance['status']!='compared_distinct_temporal_scopes' or balance['holder_status']!='observations_match':
+        return [],None
+    stamp=integer(balance['holder_observed_at'])
+    require(stamp>=integer(balance['holder_started_at'])>0,'invalid balance hint observation time')
+    rows=balance['discrepancies']
+    require(len(rows)==len({x['wallet'] for x in rows}) and
+            len(rows)==balance['wallet_union_count']-balance['comparison_counts'].get('equal_observed_net',0),
+            'balance hint census mismatch')
+    for x in rows:
+        require(signed_delta(x['difference_raw'])==integer(x['holder_observed_balance_raw'])-
+                signed_delta(x['journal_observed_net_raw']) and signed_delta(x['difference_raw'])!=0,
+                'balance hint difference mismatch')
+    return rows,stamp
