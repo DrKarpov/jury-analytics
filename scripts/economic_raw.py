@@ -1,0 +1,251 @@
+"""Bounded shared acquisition and deterministic replay of raw economic traces."""
+import time
+from collections import Counter, defaultdict, deque
+from functools import partial
+
+from direct_transfer_adapter import RULE, evaluate, unresolved
+from genesis_checkpoint import ANCHOR, checked, signed
+from indexer import digest, hash_id, publish
+from provider import tonapi_request
+from raw_trace import VerifiedTrace, bind_compared_endpoints, evidence, good, op
+from recovery import read
+
+ARCHIVE_VERSION = 2
+ROUTE_RULE = 'raw_route_inputs_v1'
+RETRY_SECONDS = 600
+TERMINAL = {'supported', 'unsupported', 'route_inputs_available'}
+
+
+def candidates(records, history):
+    direct = {}
+    grouped = defaultdict(list)
+    venues = defaultdict(set)
+    for movement in records:
+        if movement['status'] in ('no_indexed_endpoint', 'ambiguous_indexed_endpoint',
+                                  'indexed_endpoint_conflict'):
+            continue
+        trace = movement['trace']
+        indexed = next(idx for idx in history.traces[trace] if idx['tx'] == movement['index_tx'])
+        grouped[trace].append((movement, indexed))
+        claim = movement['claim'] or {}
+        if claim.get('venue') in ('stonfi_v2', 'dedust_v2'):
+            venues[trace].add(claim['venue'])
+        if (movement['status'] in ('bound_transfer_claim', 'delivery_bound_no_economic_claim') and
+                len(history.traces[trace]) == 1 and indexed['tx'] == movement['sender_tx'] and
+                all(c['kind'] == 'transfer' for c in history.events.get(trace, []))):
+            direct[trace] = (movement, indexed)
+    routes = {t: (sorted(grouped[t], key=lambda x: x[0]['movement_id']), sorted(v)) for t, v in venues.items()}
+    return direct, routes
+
+
+def inspect_routes(raw, trace, legs, observed):
+    """Expose exact JURY edges for protocol adapters without asserting a swap."""
+    result = {'rule': ROUTE_RULE, 'trace': trace, 'economic_kind': 'unknown',
+              'paired_deliveries': [], 'unresolved_deliveries': {}, 'graph_issue_counts': {}}
+    try:
+        graph = VerifiedTrace(raw, trace)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as ex:
+        return {**result, 'status': 'unresolved', 'category': unresolved(ex)['category']}
+    for movement, indexed in sorted(legs, key=lambda x: x[0]['movement_id']):
+        mid = movement['movement_id']
+        try:
+            message = bind_compared_endpoints(graph, movement, observed)
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as ex:
+            result['unresolved_deliveries'][mid] = unresolved(ex)['category']
+            continue
+        result['paired_deliveries'].append({
+            'message': mid, 'sender_tx': movement['sender_tx'], 'recipient_tx': movement['recipient_tx'],
+            'amount_raw': indexed['amount_raw'], 'opcode': op(message),
+        })
+    issues = Counter()
+    causal_edges = []
+    for tx_id, children in sorted(graph.children.items()):
+        try:
+            graph.outputs(tx_id)
+            for child, message in children:
+                graph.outputs(child)
+                causal_edges.append({
+                    'sender_tx': tx_id, 'recipient_tx': child, 'message': hash_id(message['hash']),
+                    'opcode': op(message), 'sender_succeeded': good(graph.txs[tx_id]),
+                    'recipient_succeeded': good(graph.txs[child]), 'bounced': message.get('bounced'),
+                })
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as ex:
+            issues[unresolved(ex)['category']] += 1
+    causal_edges.sort(key=lambda x: (x['sender_tx'], x['recipient_tx'], x['message']))
+    complete = not issues and not result['unresolved_deliveries']
+    return {**result, 'status': 'route_inputs_available' if complete else 'partial_route_inputs',
+            'graph_issue_counts': dict(issues), 'causal_edges': causal_edges,
+            'external_output_messages': [
+                {'sender_tx': tx_id, 'message': msg}
+                for tx_id, hashes in sorted(graph.external_outputs.items()) for msg in sorted(hashes)
+            ]}
+
+
+def capture_path(folder, trace, revision):
+    return folder / 'observations' / trace / f'capture-{revision:08d}.json'
+
+
+def archive_capture(folder, trace, raw, observed_at, previous):
+    evidence(hash_id(trace) == trace, 'provider_format', 'invalid archive trace id')
+    raw_digest = digest(raw)
+    if previous and previous['raw_digest'] == raw_digest:
+        return previous, False
+    revision = previous['revision'] + 1 if previous else 0
+    record = signed({'version': ARCHIVE_VERSION, 'provider': 'tonapi/v2/traces', 'trace': trace,
+                     'revision': revision, 'previous_digest': previous['digest'] if previous else None,
+                     'observed_at': observed_at, 'raw_digest': raw_digest, 'raw': raw})
+    path = capture_path(folder, trace, revision)
+    evidence(not path.exists(), 'contradictory', 'raw observation revision already exists')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    publish(record, path)
+    return record, True
+
+
+def replay(folder, traces):
+    active = {}
+    for trace_folder in sorted((folder / 'observations').glob('*')):
+        trace = trace_folder.name
+        if trace not in traces:
+            continue
+        previous = None
+        for revision, path in enumerate(sorted(trace_folder.glob('*.json'))):
+            record = checked(read(path))
+            evidence(record['version'] == ARCHIVE_VERSION and record['provider'] == 'tonapi/v2/traces' and
+                     record['trace'] == trace and record['revision'] == revision and
+                     record['previous_digest'] == (previous['digest'] if previous else None) and
+                     path == capture_path(folder, trace, revision) and record['raw_digest'] == digest(record['raw']),
+                     'contradictory', 'raw observation filename or lineage mismatch')
+            previous = record
+        if previous is not None:
+            active[trace] = previous
+    return active
+
+
+def select_queue(direct, routes, active, pending, verdicts, now):
+    def eligible(trace):
+        return (verdicts.get(trace) not in TERMINAL and
+                now - max(active.get(trace, {}).get('observed_at', 0),
+                          pending.get(trace, {}).get('at', 0)) >= RETRY_SECONDS)
+
+    lanes = defaultdict(list)
+    for trace, (m, idx) in direct.items():
+        if eligible(trace):
+            lanes['legacy_transfer' if m['claim'] else (
+                'recent_unclassified' if idx['time'] > ANCHOR else 'historical_unclassified'
+            )].append((idx['time'], trace))
+    for trace, (legs, venues) in routes.items():
+        if eligible(trace):
+            lanes[venues[0]].append((min(idx['time'] for _, idx in legs), trace))
+    queue = []
+    order = ('legacy_transfer', 'historical_unclassified', 'recent_unclassified', 'stonfi_v2', 'dedust_v2')
+    fresh = [deque(sorted(pair for pair in lanes[lane] if pair[1] not in pending and pair[1] not in active))
+             for lane in order]
+    retry = deque(sorted(
+        (max(active.get(trace, {}).get('observed_at', 0), pending.get(trace, {}).get('at', 0)), trace)
+        for lane in lanes.values() for _, trace in lane if trace in pending or trace in active
+    ))
+    while any(fresh) or retry:
+        queue.extend(lane.popleft()[1] for lane in fresh if lane)
+        if retry:
+            queue.append(retry.popleft()[1])
+    return queue
+
+
+def run(store, records, history, observed, fetch=tonapi_request, limit=6, seconds=22):
+    evidence(0 <= limit <= 20 and 0 < seconds <= 60, 'provider_format', 'invalid raw acquisition budget')
+    folder = store / 'continuation' / 'v1' / 'economic-raw' / 'v2'
+    if limit:
+        folder.mkdir(parents=True, exist_ok=True)
+    direct, routes = candidates(records, history)
+    traces = set(direct) | set(routes)
+    evidence(not (set(direct) & set(routes)), 'contradictory', 'competing raw adapter candidate')
+    active = replay(folder, traces)
+
+    def interpret(trace, raw):
+        if trace in direct:
+            movement, indexed = direct[trace]
+            return evaluate(raw, trace, indexed, movement, observed)
+        return inspect_routes(raw, trace, routes[trace][0], observed)
+
+    def verdict(outcome):
+        return outcome['category'] if outcome['status'] == 'unresolved' else outcome['status']
+
+    outcomes = {t: interpret(t, rec['raw']) for t, rec in active.items()}
+    pending_path = folder / 'pending.json'
+    checkpoint = checked(read(pending_path)) if pending_path.exists() else {'version': ARCHIVE_VERSION, 'failures': {}}
+    evidence(checkpoint['version'] == ARCHIVE_VERSION, 'contradictory', 'raw pending version mismatch')
+    pending = checkpoint['failures']
+    pending = {t: f for t, f in pending.items() if t in traces}
+    now = int(time.time())
+    started = time.monotonic()
+    deadline = started + seconds
+    if fetch is tonapi_request:
+        fetch = partial(fetch, deadline=deadline)
+    queue = select_queue(direct, routes, active, pending,
+                         {t: verdict(o) for t, o in outcomes.items()}, now)
+    attempts = added = read_failures = response_bytes = 0
+    stop = None
+    for trace in queue[:limit]:
+        if time.monotonic() >= deadline:
+            stop = 'budget'
+            break
+        attempts += 1
+        try:
+            raw = fetch('traces/' + trace, {})
+        except (OSError, ValueError) as ex:
+            read_failures += 1
+            pending[trace] = {'at': int(time.time()), 'reason': type(ex).__name__ + ': ' + str(ex)[:160]}
+            if isinstance(ex, OSError) and getattr(ex, 'code', None) != 404:
+                stop = type(ex).__name__
+                break
+            continue
+        # Persist even unsupported, partial or malformed JSON responses before interpretation.
+        capture, wrote = archive_capture(folder, trace, raw, int(time.time()), active.get(trace))
+        response_bytes += capture_path(folder, trace, capture['revision']).stat().st_size
+        added += wrote
+        if wrote:
+            active[trace] = capture
+            outcomes[trace] = interpret(trace, raw)
+        result = outcomes[trace]
+        if verdict(result) in TERMINAL:
+            pending.pop(trace, None)
+        else:
+            pending[trace] = {'at': int(time.time()), 'reason': result.get('reason', verdict(result))}
+    acquisition_elapsed = time.monotonic() - started
+    restored = replay(folder, traces)
+    evidence(active == restored and outcomes == {t: interpret(t, r['raw']) for t, r in restored.items()},
+             'contradictory', 'raw evidence cold replay differs')
+    pending = {t: f for t, f in pending.items() if verdict(outcomes.get(t, {'status': 'pending'}))
+               not in TERMINAL}
+    if limit:
+        publish(signed({'version': ARCHIVE_VERSION, 'failures': pending}), pending_path)
+
+    direct_outcomes = {t: o for t, o in outcomes.items() if t in direct}
+    route_outcomes = {t: {**o, 'venue_claims': routes[t][1]} for t, o in outcomes.items() if t in routes}
+    supported = sorted((o['proof'] for o in direct_outcomes.values() if o['status'] == 'supported'),
+                       key=lambda x: x['movement_id'])
+    evidence(len({x['movement_id'] for x in supported}) == len(supported),
+             'contradictory', 'duplicate raw adapter movement')
+    return {
+        'rule': RULE, 'candidate_traces': len(direct),
+        'legacy_transfer_candidates': sum(bool(m['claim']) for m, _ in direct.values()),
+        'unclassified_candidates': sum(not m['claim'] for m, _ in direct.values()),
+        'raw_supported_direct_transfer_shapes': len(supported),
+        'previously_unclassified_supported': sum(not direct[x['trace']][0]['claim'] for x in supported),
+        'raw_observation_counts': dict(Counter(verdict(o) for o in direct_outcomes.values())),
+        'new_observations': added, 'attempted': attempts,
+        'archived_observations': sum(1 for _ in (folder / 'observations').glob('*/*.json')),
+        'pending_failures': len(pending), 'pending_or_unverified': len(direct) - len(supported),
+        'failure_reasons': dict(Counter(x['reason'] for x in pending.values())),
+        'evidence_head_digest': digest({t: r['digest'] for t, r in restored.items()}),
+        'proof_digest': digest(supported), 'examples': supported[:6], 'stop_reason': stop,
+        'cold_replay_equal': True,
+        'acquisition': {'elapsed_seconds': round(acquisition_elapsed, 3), 'archive_response_bytes': response_bytes,
+                        'transport_failures': read_failures},
+        'route_inputs': {'rule': ROUTE_RULE, 'candidate_traces': len(routes),
+                         'observed_traces': len(route_outcomes), 'available_traces': sum(
+                             o['status'] == 'route_inputs_available' for o in route_outcomes.values()),
+                         'status_counts': dict(Counter(verdict(o) for o in route_outcomes.values())),
+                         'paired_deliveries': sum(len(o['paired_deliveries']) for o in route_outcomes.values()),
+                         'result_digest': digest(route_outcomes), 'examples': [route_outcomes[t] for t in sorted(route_outcomes)[:2]]},
+    }

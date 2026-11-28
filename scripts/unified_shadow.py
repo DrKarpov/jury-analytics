@@ -56,7 +56,7 @@ def frontier(obs,roots):
     require(len({(e['side'],e['message']) for e in edges})==len(edges),'duplicate unified frontier edge')
     return edges
 
-def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
+def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_limit=6):
     require(1<=limit<=20 and 1<=seconds<=120,'invalid unified peer budget')
     g=store/'genesis'/'v1';master=read(g/'master.json');md=master['digest'];messages=validate_master(master)
     roots=set();historical_receipts={}
@@ -217,7 +217,7 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
     publish(balance,folder/'balance-diagnostic.json')
     print('BALANCE DIAGNOSTIC',json.dumps({k:v for k,v in balance.items() if k!='discrepancies'},sort_keys=True),flush=True)
     economic=signed({'version':1,'master_digest':md,'target_timestamp':target,
-                     'ledger_digest':ledger_record['digest'],**economic_bridge(store,after,obs.rows,target)})
+                     'ledger_digest':ledger_record['digest'],**economic_bridge(store,after,obs.rows,target,raw_limit=raw_limit)})
     publish(economic,folder/'economic-status.json')
     print('ECONOMIC BRIDGE',json.dumps({k:v for k,v in economic.items() if k!='unbound_movement_examples'},sort_keys=True),flush=True)
     publish(ledger_record,folder/'ledger-status.json')
@@ -255,4 +255,11 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40):
     return summary
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--store',type=Path,required=True);p.add_argument('--limit',type=int,default=6);p.add_argument('--seconds',type=int,default=40);a=p.parse_args();run(a.store,limit=a.limit,seconds=a.seconds)
+    p=argparse.ArgumentParser()
+    p.add_argument('--store',type=Path,required=True)
+    p.add_argument('--limit',type=int,default=6)
+    p.add_argument('--seconds',type=int,default=40)
+    p.add_argument('--raw-limit',type=int,choices=range(21),default=6,
+                   help='maximum economic trace requests, or zero to replay only that stage')
+    a=p.parse_args()
+    run(a.store,limit=a.limit,seconds=a.seconds,raw_limit=a.raw_limit)

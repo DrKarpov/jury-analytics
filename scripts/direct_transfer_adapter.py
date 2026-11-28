@@ -1,146 +1,89 @@
-"""First raw economic adapter: conservative direct-transfer trace shape.
+"""Replay a conservative single-delivery TEP-74 transfer against canonical rows."""
+from indexer import integer
+from provider import address
+from raw_trace import VerifiedTrace, TraceEvidenceError, account, body, evidence, good, op
+from raw_trace import bind_compared_endpoints
 
-A recognized trace contains one exact JURY delivery, one owner-initiated
-request, and only matching notification/excess edges. It is not a historical
-owner-state proof. Unknown or compound traces are not assigned trade labels.
-"""
-import time
-from collections import Counter
-from functools import partial
-from continuation_shadow import require
-from genesis_checkpoint import ANCHOR,checked,signed
-from indexer import digest,integer,publish
-from liquidity_proof import Graph,account,good,op,peer,body,lt
-from provider import address,tonapi_request
-from recovery import read
-from wallet_history import row,INTERNAL
+RULE = 'direct_transfer_shape_v2'
+NOTIFY = '0x7362d09c'
+EXCESS = '0xd53276db'
 
-RULE='direct_transfer_shape_v1'
-TRANSFER='0x0f8a7ea5'
-NOTIFY='0x7362d09c'
-EXCESS='0xd53276db'
 
-def normalized_agrees(raw,wallet,saved):
-    normalized=row(raw,wallet,True)
-    return all(saved.get(k)==v for k,v in normalized.items()) and raw.get('success')==saved['alternate_success']
+def bind_delivery(graph, indexed, movement, observed):
+    evidence(indexed['tx'] == movement['sender_tx'], 'unsupported', 'indexed endpoint is not the sender')
+    bind_compared_endpoints(graph, movement, observed)
+    root, destination, query = graph.bind(indexed)
+    evidence(destination == movement['recipient_tx'], 'contradictory', 'indexed delivery destination differs')
+    return root, query
 
-def verify(tree,trace,indexed,movement,observed):
-    require(indexed['tx']==movement['sender_tx'],'unsupported indexed endpoint')
-    g=Graph(tree,trace);s=movement['sender_tx'];v=movement['recipient_tx']
-    root,recipient,qid=g.bind(indexed)
-    require(root==trace and recipient==v,'transfer is not a single root-initiated delivery')
-    source=address(indexed['source']);destination=address(indexed['destination'])
-    require(source!=destination and account(g.txs[root])==source and good(g.txs[root]),'unsupported root owner')
-    external=g.txs[root].get('in_msg') or {}
-    require(external.get('msg_type')=='ext_in_msg','root is not an external owner request')
-    sw,saved_s=observed[s];dw,saved_v=observed[v]
-    require(normalized_agrees(g.txs[s],sw,saved_s) and normalized_agrees(g.txs[v],dw,saved_v),
-            'raw trace endpoints disagree with independent delivery')
-    require(saved_v['in']['hash']==movement['movement_id'],'canonical delivery hash mismatch')
-    require(len({source,destination,sw,dw})==4,'overlapping wallet roles')
-    expected={(root,s),(s,v)}
-    notices=excesses=0
-    for h,x in g.txs.items():
-        require(good(x),'failed transaction in direct transfer')
-        declared={m['hash'] for m in x.get('out_msgs',[]) if m.get('msg_type')=='int_msg'}
-        actual={m['hash'] for _,m in g.children[h]}
-        require(declared==actual,'incomplete direct transfer graph')
-        for y,m in g.children[h]:
-            require(m.get('bounced') is False,'bounced direct transfer edge')
-            if (h,y) in expected:continue
-            if h==v and op(m)==NOTIFY and account(g.txs[y])==destination:
-                d=body(m)
-                require(integer(d['query_id'])==qid and integer(d['amount'])==integer(indexed['amount_raw'])
-                        and address(d['sender'])==source,'transfer notification mismatch')
-                notices+=1
-            elif h==v and op(m)==EXCESS and account(g.txs[y])==source:
-                require(integer(body(m)['query_id'])==qid,'excess query mismatch')
-                excesses+=1
-            else:raise ValueError('additional or unsupported causal leg')
-            require(not g.children[y],'recipient callback has further effects')
-    require(notices<=1 and excesses<=1,'duplicate auxiliary transfer legs')
-    require(len(g.txs)==3+notices+excesses,'unexpected direct transfer graph size')
-    return {'rule':RULE,'kind':'direct_transfer_shape_supported','trace':trace,
-            'movement_id':movement['movement_id'],'sender_tx':s,'recipient_tx':v,
-            'source_owner_request':source,'destination_owner_request':destination,
-            'amount_raw':indexed['amount_raw'],'query_id':str(qid),
-            'notification_count':notices,'excess_count':excesses,
-            'scope':'raw causal direct-transfer shape and exact compared JURY delivery; not historical owner continuity or quote proof'}
 
-def candidates(records,history):
-    result={}
-    for m in records:
-        if m['status'] not in ('bound_transfer_claim','delivery_bound_no_economic_claim'):continue
-        t=m['trace'];rows=history.traces[t]
-        if len(rows)!=1 or m['index_tx']!=m['sender_tx']:continue
-        if any(c['kind']!='transfer' for c in history.events.get(t,[])):continue
-        result[t]=(m,rows[0])
-    return result
+def verify(graph, trace, indexed, movement, observed):
+    sender, recipient = movement['sender_tx'], movement['recipient_tx']
+    root, query = bind_delivery(graph, indexed, movement, observed)
+    evidence(root == trace, 'unsupported', 'transfer is not initiated by the trace root')
+    source, destination = address(indexed['source']), address(indexed['destination'])
+    sw, dw = observed[sender][0], observed[recipient][0]
+    evidence(len({source, destination, sw, dw}) == 4, 'unsupported', 'overlapping wallet roles')
+    root_tx = graph.txs[root]
+    evidence(account(root_tx) == source and good(root_tx) and
+             (root_tx.get('in_msg') or {}).get('msg_type') == 'ext_in_msg',
+             'unsupported', 'root is not a successful external owner request')
+    graph.outputs(root)
+    # Require the declared response address to agree across transfer request
+    # and delivery bodies before accepting any excess payment.
+    notice_count = excess_count = no_gas_count = 0
+    roles = {(root, sender), (sender, recipient)}
+    for tx_id, children in graph.children.items():
+        for child_id, message in children:
+            evidence(message.get('bounced') is False, 'unsupported', 'bounced transfer edge')
+            if (tx_id, child_id) in roles:
+                continue
+            child = graph.txs[child_id]
+            evidence(tx_id == recipient and not graph.children[child_id],
+                     'unsupported', 'additional causal leg')
+            graph.outputs(child_id)
+            data = body(message)
+            if op(message) == NOTIFY and account(child) == destination:
+                evidence(integer(data['query_id']) == query and
+                         integer(data['amount']) == integer(indexed['amount_raw']) and
+                         address(data['sender']) == source,
+                         'contradictory', 'transfer notification differs')
+                phase = child.get('compute_phase') or {}
+                no_gas = (child.get('aborted') is True and child.get('success') is False and
+                          phase.get('skipped') is True and phase.get('skip_reason') == 'cskip_no_gas' and
+                          message.get('bounce') is False)
+                evidence(good(child) or no_gas, 'unsupported', 'notification outcome has effects or is unknown')
+                notice_count += 1
+                no_gas_count += no_gas
+            elif op(message) == EXCESS:
+                request = body(graph.parents[sender][1])
+                delivery = body(graph.parents[recipient][1])
+                response = address(request['response_destination'])
+                evidence(response == address(delivery['response_address']) == account(child) and
+                         integer(data['query_id']) == query and good(child),
+                         'unsupported', 'excess payment does not match the declared response')
+                excess_count += 1
+            else:
+                raise TraceEvidenceError('unsupported', 'additional or unsupported causal leg')
+    evidence(not graph.external_outputs, 'unsupported', 'transfer also emitted external messages')
+    evidence(notice_count <= 1 and excess_count <= 1, 'unsupported', 'duplicate auxiliary legs')
+    return {'rule': RULE, 'kind': 'direct_transfer_shape_supported', 'trace': trace,
+            'movement_id': movement['movement_id'], 'sender_tx': sender, 'recipient_tx': recipient,
+            'source_owner_request': source, 'destination_owner_request': destination,
+            'amount_raw': indexed['amount_raw'], 'query_id': str(query),
+            'notification_count': notice_count, 'no_gas_notification_count': no_gas_count,
+            'excess_count': excess_count,
+            'scope': 'BOC-backed trace shape and compared delivery endpoints; historical owner continuity unproven'}
 
-def run(store,records,history,observed,fetch=tonapi_request,limit=6,seconds=22):
-    require(1<=limit<=20 and 0<seconds<=60,'invalid raw adapter budget')
-    folder=store/'continuation'/'v1'/'economic-raw';folder.mkdir(parents=True,exist_ok=True)
-    dest=folder/'observations';dest.mkdir(exist_ok=True)
-    wanted=candidates(records,history)
-    fps={t:digest({'rule':RULE,'movement_id':m['movement_id'],'indexed':idx}) for t,(m,idx) in wanted.items()}
-    active={};stale=0
-    for path in sorted(dest.glob('*.json')):
-        rec=checked(read(path));t=rec['trace']
-        require(path.stem==t+'-'+rec['fingerprint'],'raw economic filename mismatch')
-        if fps.get(t)!=rec['fingerprint']:stale+=1;continue
-        require(t not in active,'duplicate active raw observation')
-        m,idx=wanted[t]
-        outcome=evaluate(rec['raw'],t,idx,m,observed)
-        require(outcome==rec['outcome'],'raw economic replay mismatch')
-        active[t]=rec
-    pending=folder/'pending.json'
-    old=checked(read(pending)) if pending.exists() else {'rule':RULE,'failures':{}}
-    require(old['rule']==RULE,'raw economic pending rule mismatch')
-    failures={t:x for t,x in old['failures'].items() if fps.get(t)==x['fingerprint'] and t not in active}
-    now=int(time.time());deadline=time.monotonic()+seconds
-    if fetch is tonapi_request:fetch=partial(fetch,deadline=deadline)
-    todo=[t for t in wanted if t not in active and now-failures.get(t,{}).get('at',0)>=600]
-    # Interleave legacy transfer claims with previously unclassified candidates.
-    old_claim=sorted((t for t in todo if wanted[t][0]['claim']),key=lambda t:(wanted[t][1]['time'],t))
-    unknown=sorted((t for t in todo if not wanted[t][0]['claim']),key=lambda t:(wanted[t][1]['time'],t))
-    queue=[]
-    while old_claim or unknown:
-        for group in (old_claim,unknown):
-            if group:queue.append(group.pop(0))
-    attempts=added=0;stop=None
-    for t in queue[:limit]:
-        if time.monotonic()>=deadline:stop='budget';break
-        attempts+=1;m,idx=wanted[t]
-        try:raw=fetch('traces/'+t,{})
-        except (OSError,ValueError,KeyError,TypeError) as ex:
-            failures[t]={'fingerprint':fps[t],'at':int(time.time()),'reason':type(ex).__name__+': '+str(ex)[:160]}
-            if isinstance(ex,OSError) and getattr(ex,'code',None)!=404:stop=type(ex).__name__;break
-            continue
-        outcome=evaluate(raw,t,idx,m,observed)
-        # Incomplete, provider-changing or undecodable responses remain retryable.
-        if outcome['status']=='unresolved':
-            failures[t]={'fingerprint':fps[t],'at':int(time.time()),'reason':outcome['reason']}
-            continue
-        rec=signed({'version':1,'rule':RULE,'trace':t,'fingerprint':fps[t],'raw':raw,'outcome':outcome})
-        path=dest/(t+'-'+fps[t]+'.json');require(not path.exists(),'raw economic observation exists')
-        publish(rec,path);active[t]=rec;failures.pop(t,None);added+=1
-    for t,rec in active.items():
-        m,idx=wanted[t];require(evaluate(rec['raw'],t,idx,m,observed)==rec['outcome'],'raw adapter cold replay differs')
-    publish(signed({'rule':RULE,'failures':failures}),pending)
-    supported=[x['outcome']['proof'] for x in active.values() if x['outcome']['status']=='supported']
-    supported.sort(key=lambda x:x['movement_id'])
-    require(len({x['movement_id'] for x in supported})==len(supported),'duplicate raw adapter movement')
-    return {'rule':RULE,'candidate_traces':len(wanted),'legacy_transfer_candidates':sum(bool(m['claim']) for m,_ in wanted.values()),
-            'unclassified_candidates':sum(not m['claim'] for m,_ in wanted.values()),
-            'raw_supported_direct_transfer_shapes':len(supported),
-            'previously_unclassified_supported':sum(not wanted[x['trace']][0]['claim'] for x in supported),
-            'new_observations':added,'attempted':attempts,'stale_observations':stale,
-            'pending_failures':len(failures),'pending_or_unverified':len(wanted)-len(active),
-            'failure_reasons':dict(Counter(x['reason'] for x in failures.values())),
-            'proof_digest':digest(supported),'examples':supported[:6],'stop_reason':stop,'cold_replay_equal':True,
-            'scope':'bounded raw direct-transfer adapter; not final owner proof, trade classification, liquidity or PnL'}
 
-def evaluate(raw,t,idx,m,observed):
-    try:return {'status':'supported','proof':verify(raw,t,idx,m,observed)}
-    except (ValueError,KeyError,TypeError,AttributeError,IndexError) as ex:
-        return {'status':'unresolved','reason':type(ex).__name__+': '+str(ex)[:160]}
+def unresolved(ex):
+    category = ex.category if isinstance(ex, TraceEvidenceError) else 'provider_format'
+    return {'status': 'unresolved', 'category': category, 'reason': str(ex)[:160]}
+
+
+def evaluate(raw, trace, indexed, movement, observed):
+    try:
+        graph = VerifiedTrace(raw, trace)
+        return {'status': 'supported', 'proof': verify(graph, trace, indexed, movement, observed)}
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as ex:
+        return unresolved(ex)

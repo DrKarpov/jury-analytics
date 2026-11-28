@@ -2,56 +2,11 @@
 import base64
 from indexer import integer,hash_id
 from provider import address
-from discrepancy import tree_index
+from raw_trace import Graph, INTERNAL, TRANSFER, account, body, good, lt, need, one, op, uid
 POOL_CODE='ba1622d85268da7fa39cfc09df5c069e904899cc6522bf97d1d3443fc89d0ec6'
 JOIN,EXIT,CREDIT='0x25251ee0','0xf6f6a3aa','0x855afcbd'
 WITHDRAW,POSITION_WITHDRAW,DEPOSIT_CREDIT='0x20b5ef89','0xbc1531a9','0xdc5ddba1'
-TRANSFER,INTERNAL,NOTIFY='0x0f8a7ea5','0x178d4519','0x7362d09c'
-def need(ok,why):
-    if not ok:raise ValueError(why)
-def one(xs,why):
-    need(len(xs)==1,why+': '+str(len(xs)))
-    return xs[0]
-def account(x):return address(x['account']['address'])
-def peer(m,k):return address(m[k]['address'])
-def op(m):return str(m.get('op_code','')).lower()
-def good(x):return x.get('success') is True and x.get('aborted') is False
-def uid(x):return hash_id(x['hash'])
-def lt(x):return integer(x['lt'])
-def body(m):return m['decoded_body']
-
-class Graph:
-    def __init__(self,tree,t):
-        self.txs=tree_index(tree,t);self.parents={};self.children={h:[] for h in self.txs}
-        stack=[tree];seen=set()
-        while stack:
-            n=stack.pop();x=n['transaction'];h=uid(x);actual=set()
-            for c in n.get('children') or []:
-                y=c['transaction'];v=uid(y);m=y['in_msg'];mid=hash_id(m['hash'])
-                need(v not in self.parents and mid not in seen,'duplicate causal message')
-                need(m.get('msg_type')=='int_msg' and peer(m,'source')==account(x) and peer(m,'destination')==account(y) and lt(x)<lt(y),'invalid message edge')
-                if m.get('created_lt') is not None:need(lt(x)<integer(m['created_lt'])<lt(y),'invalid message logical time')
-                self.parents[v]=(h,m);self.children[h].append((v,m));seen.add(mid);actual.add(mid);stack.append(c)
-            declared={hash_id(m['hash']) for m in x.get('out_msgs',[]) if m.get('msg_type')=='int_msg'}
-            if declared:need(declared==actual,'incomplete trace outputs')
-        need(set(self.parents)==set(self.txs)-{t},'incomplete trace graph')
-    def edge(self,h,opcode,dest=None):
-        v,m=one([(v,m) for v,m in self.children[h] if op(m)==opcode and (dest is None or account(self.txs[v])==dest)],'missing or ambiguous '+opcode)
-        need(good(self.txs[h]) and good(self.txs[v]) and m.get('bounced') is False,'failed route edge')
-        return v,m
-    def incoming(self,h,opcode):
-        u,m=self.parents[h]
-        need(op(m)==opcode and good(self.txs[u]) and good(self.txs[h]) and m.get('bounced') is False,'invalid causal '+opcode)
-        return u,m
-    def bind(self,r):
-        h=r['tx'];x=self.txs[h]
-        need(not r['aborted'] and good(x) and lt(x)==integer(r['lt']) and integer(x['utime'])==r['time'],'indexed transfer binding')
-        u,m=self.incoming(h,TRANSFER);qty=integer(r['amount_raw']);b=body(m);qid=integer(b['query_id'])
-        need(qty>0 and account(self.txs[u])==r['source'] and integer(b['amount'])==qty and address(b['destination'])==r['destination'],'transfer decoded amount/owner mismatch')
-        v,n=self.edge(h,INTERNAL);b=body(n)
-        need(integer(b['amount'])==qty and integer(b['query_id'])==qid and address(b['from'])==r['source'],'delivery body mismatch')
-        return u,v,qid
-
+NOTIFY='0x7362d09c'
 def center_pool(raw,tx):
     x=one(raw['transactions'],'historical transaction lookup')
     need(uid(x)==uid(tx) and lt(x)==lt(tx) and address(x['account'])==account(tx) and integer(x['now'])==integer(tx['utime']),'pool transaction mismatch')

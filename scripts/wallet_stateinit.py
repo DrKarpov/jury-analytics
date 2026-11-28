@@ -21,7 +21,7 @@ def crc32c(raw):
         for _ in range(8):crc=(crc>>1)^(0x82f63b78 if crc&1 else 0)
     return (crc^0xffffffff).to_bytes(4,'little')
 
-def boc(raw):
+def boc(raw, *, allow_library_references=False):
     require(len(raw)>=10 and raw[:4]==bytes.fromhex('b5ee9c72'),'unsupported BOC magic')
     flags=raw[4];size=flags&7;offset=raw[5];idx=bool(flags&128);crc=bool(flags&64)
     require(1<=size<=4 and 1<=offset<=8 and not flags&0x38,'unsupported BOC flags')
@@ -41,13 +41,19 @@ def boc(raw):
     require(pos+total==len(raw),'BOC size mismatch')
     start=pos;cells=[];ends=[]
     for i in range(count):
-        d1,d2=take(2);require(d1<=4,'unsupported nonordinary or levelled cell')
+        d1,d2=take(2)
+        library_reference = allow_library_references and d1 == 8 and d2 == 66
+        require(d1<=4 or library_reference,'unsupported nonordinary or levelled cell')
         data=take((d2+1)//2);bits=''.join(f'{b:08b}' for b in data)
         if d2&1:
             require(data and data[-1]!=0 and data[-1]!=128,'invalid top-up')
             bits=bits[:bits.rfind('1')]
         require(len(bits)<=1023 and d2==len(bits)//8+(len(bits)+7)//8,'bad cell descriptor')
-        refs=[num(size) for _ in range(d1)]
+        if library_reference:
+            # Level-zero Library Reference exotic cell: tag 2 and a 256-bit library hash.
+            # The serialized reference can be hashed without loading the library code.
+            require(data[0] == 2, 'unsupported exotic cell type')
+        refs=[num(size) for _ in range(d1 & 7)]
         require(all(i<r<count for r in refs),'invalid cell reference order')
         cells.append({'bits':bits,'refs':refs,'repr':bytes([d1,d2])+data})
         ends.append(pos-start)

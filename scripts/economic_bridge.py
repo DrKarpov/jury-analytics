@@ -103,7 +103,7 @@ def bind(projection,observed,transfers,events,revision_by_trace,audits,cutoff):
             'records':records,'unbound_indexed_transactions':remaining,'unbound_claim_ids':orphan_claims,
             'scope':'delivery-backed legacy economic claims only; not verified economic classification, LP, quote settlement, fees, owner continuity or PnL'}
 
-def run(store,projection,observed,cutoff):
+def run(store,projection,observed,cutoff,*,raw_limit=6):
     from persistent_preview import corrected_history
     from current_audit import revisions,replay,summarize,primary_swaps
     h,_,_,_=corrected_history(store)
@@ -115,14 +115,15 @@ def run(store,projection,observed,cutoff):
     reversed_projection={**projection,'events':list(reversed(projection['events']))}
     require(result==bind(reversed_projection,observed,reversed(rows),reversed(events),current,audits,cutoff),
             'economic claim binding replay order differs')
-    from direct_transfer_adapter import run as raw_direct_transfer
-    raw_direct=raw_direct_transfer(store,result['records'],h,observed)
+    from economic_raw import run as raw_direct_transfer
+    raw_direct=raw_direct_transfer(store,result['records'],h,observed,limit=raw_limit)
+    raw_routes=raw_direct.pop('route_inputs')
     result_digest=digest(result)
     compact={k:v for k,v in result.items() if k not in ('records','unbound_indexed_transactions','unbound_claim_ids')}
     # Full deterministic mapping can be regenerated; avoid a large mutable
     # derived file in the Git evidence store. Persist exact scope and digests.
     return {**compact,'history_head':h.head,'projection_digest':digest(projection),
-            'raw_direct_transfer':raw_direct,'result_digest':result_digest,'movement_mapping_digest':digest(result['records']),
+            'raw_direct_transfer':raw_direct,'raw_route_inputs':raw_routes,'result_digest':result_digest,'movement_mapping_digest':digest(result['records']),
             'unbound_index_digest':digest(result['unbound_indexed_transactions']),
             'unbound_claim_digest':digest(result['unbound_claim_ids']),
             'reverse_replay_equal':True,
