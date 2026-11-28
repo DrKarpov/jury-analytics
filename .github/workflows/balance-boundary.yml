@@ -1,0 +1,61 @@
+name: Reconcile historical JURY states on one master block
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: jury-persistent-data
+  cancel-in-progress: false
+jobs:
+  capture:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: store
+          ref: data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned Merkle proof decoder
+        run: npm ci --prefix source/tools/ton-proof --ignore-scripts --no-audit --no-fund
+      - name: Verify reproducible balance and supply decoding
+        run: |
+          python3 -m unittest discover -s source/tests -p test_balance_boundary.py -v
+          node source/tests/boundary_proofs.test.cjs
+      - name: Capture and checkpoint two bounded state batches
+        env:
+          TONCENTER_API_KEY: ${{ secrets.TONCENTER_API_KEY }}
+          TONAPI_API_KEY: ${{ secrets.TONAPI_API_KEY }}
+        run: |
+          set -o pipefail
+          evidence=genesis/v1/balance-boundary
+          for slice in 1 2; do
+            output=$(mktemp)
+            python3 -u source/scripts/balance_boundary.py --store store --evidence "store/$evidence" --limit 30 --seconds 55 | tee "$output"
+            node source/scripts/verify_boundary_proofs.cjs "store/$evidence"
+            python3 - "$output" "store/$evidence" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          balances = json.loads(Path(sys.argv[1]).read_text())
+          latest = Path(sys.argv[2]) / str(balances['boundary']['seqno'])
+          merkle = json.loads((latest / 'merkle-status.json').read_text())
+          for field in ('block_digest', 'plan_digest', 'observation_heads_digest'):
+              if balances[field] != merkle[field]:
+                  raise SystemExit(f'mismatched reconciliation evidence field: {field}')
+          PY
+            bash source/scripts/checkpoint.sh store 'Checkpoint historical JURY block-state reconciliation' "$evidence"
+            if python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r["stop_reason"] not in (None,"budget") or r["attempted"] == 0 else 1)' "$output"; then
+              break
+            fi
+          done
