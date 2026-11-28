@@ -100,3 +100,10 @@ class PersistentContinuationTests(unittest.TestCase):
         self.assertEqual(selected[:4],['edge1','edge2','edge3','balance'])
         self.assertEqual(len(selected),6)
         self.assertTrue(any(w.startswith('ordinary') for w in selected))
+
+    def test_holder_sender_priority_uses_existing_closure_lane(self):
+        target=ANCHOR+1000
+        states={w:{'rows':[{'time':ANCHOR}]} for w in ('sender','edge','ordinary1','ordinary2')}
+        selected=select_accounts(set(states),states,{}, {},target,1200,4,{'edge':100},{},{},{'sender':1})
+        self.assertEqual(selected[:2],['sender','edge'])
+        self.assertEqual(len(selected),4)

@@ -13,7 +13,7 @@ from indexer import integer,publish
 from peer_prefix import start,apply,capture,identity
 from provider import request,tonapi_request
 from recovery import read
-from wallet_history import compare,key
+from wallet_history import compare,key,successful,valid_internal
 
 def candidate_proof(record,md):
     checked(record)
@@ -125,3 +125,49 @@ def run(store,folder,md,target,known,center=request,alternate=tonapi_request,lim
              'attempted':attempted,'stop_reason':stop,'cold_replay_equal':True,
              'scope':'holder-nominated complete prefixes with initial identity; exact graph linkage still required, no owner continuity or balance proof'}
     return bases,summary
+
+def inbound_sender_focus(bases,holder_cursors,states,regular,eligible,target):
+    """Use independently verified receipts to nominate missing senders.
+
+    No new root or movement is created. A sender already observed through
+    receipt time without the matching send needs investigation, not polling
+    on the same stale hint.
+    """
+    focus=Counter();counts=Counter();seen=set()
+    for w,s in sorted(bases.items()):
+        rows=s['rows']+holder_cursors.get(w,{}).get('new_rows',[])
+        for row in rows:
+            m=row['in']
+            if not ANCHOR<row['time']<=target or not successful(row) or not valid_internal(m,w,'destination'):
+                continue
+            mid=m['hash']
+            require(mid not in seen,'duplicate holder inbound message hint')
+            seen.add(mid);peer=m['source']
+            if peer not in eligible:
+                counts['sender_outside_regular_eligible']+=1;continue
+            source_rows=states[peer]['rows']+regular.get(peer,{}).get('new_rows',[])
+            if any(successful(x) and x['lt']<row['lt'] and m in x['out'] for x in source_rows):
+                counts['sender_message_already_observed']+=1;continue
+            c=regular.get(peer)
+            if c and c['tip_reached'] and c['target']>=row['time']:
+                counts['sender_covered_without_matching_message']+=1;continue
+            focus[peer]+=1;counts['sender_requires_catchup']+=1
+    return focus,dict(counts)
+
+def sender_hints(folder,md,states,regular,eligible,target):
+    # Revalidate the original holder census, raw tip, immutable predecessor
+    # pages, initial identity and every continuation envelope before using
+    # a receipt as a scheduling hint. No status-only trust.
+    from continuation_store import load
+    proofs=load_candidates(folder,md)
+    prefixes=load_prefixes(folder,proofs,md)
+    bases={}
+    for w,s in prefixes.items():
+        ident,_=identity(s)
+        if ident is None:continue
+        rec=read(folder/'holder-candidates'/(key(w)+'.json'))
+        if ident['owner_candidate']==rec['holder_wallet']['owner']:bases[w]=s
+    live={w:s for w,s in bases.items() if s['tip']['time']>ANCHOR}
+    cursors=load(folder/'holder-accounts',live,set(live),md)
+    require(all(c['target']<=target for c in cursors.values()),'holder sender hint target rollback')
+    return inbound_sender_focus(bases,cursors,states,regular,eligible,target)

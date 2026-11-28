@@ -91,3 +91,7 @@ At anchor 1795796649 all 1,313 linked candidate chains complete, all 23,333 prim
 ### Independent holder nomination
 
 46165111610 positive net matches 554/574, discrepancy count29, one positive wallet outside journal (1 JURY). Holder census now nominates unknown addresses for existing peer prefix verifier; raw tip and full chain, initial identity and owner consistency required, no holder-derived roots or postings. Separate immutable cursor namespace, shared bounded refresh budget. A nominated prefix must still link by exact messages to the existing graph. No complete live coverage or block-pinned state proof.
+
+### Census-nominated sender dependencies
+
+46165578576 verified holder-nominated full prefix and initial identity, but no graph linkage yet; its 1 JURY inbound receipt points to a known historical wallet with no continuation cursor. Revalidate original raw prefix and cursor, nominate exact missing eligible senders in existing closure lane, distinguish already observed, covered-without-match and unknown senders. No inferred movement or root. This is acquisition feedback, not global completeness or balance certification.
