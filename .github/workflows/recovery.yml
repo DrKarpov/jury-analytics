@@ -8,6 +8,9 @@ on:
       - 'scripts/counterpart_discovery.py'
       - 'scripts/peer_prefix.py'
       - 'scripts/master_continuation.py'
+      - 'scripts/master_wallet_prefix.py'
+      - 'tests/test_master_wallet_prefix.py'
+      - 'tests/fixtures/frontier-prefix-evidence.json.gz'
       - 'scripts/unified_shadow.py'
       - 'scripts/delivery_journal.py'
       - 'scripts/economic_bridge.py'
@@ -117,6 +120,7 @@ jobs:
           python3 -m unittest discover -s source/tests -p test_counterpart_discovery.py -v
           python3 -m unittest discover -s source/tests -p test_peer_prefix.py -v
           python3 -m unittest discover -s source/tests -p test_unified_shadow.py -v
+          python3 -m unittest discover -s source/tests -p test_master_wallet_prefix.py -v
           python3 -m unittest discover -s source/tests -p test_delivery_journal.py -v
           python3 -m unittest discover -s source/tests -p test_economic_bridge.py -v
           python3 -m unittest discover -s source/tests -p test_direct_transfer_adapter.py -v

@@ -36,3 +36,69 @@ class CounterpartTests(unittest.TestCase):
         calls.clear();fetch(edge('outgoing'),c,a)
         self.assertEqual(next(x for x in calls if x[0]=='center')[2]['direction'],'in')
         self.assertEqual(next(x for x in calls if x[0]=='alternate')[1],'blockchain/messages/'+M['hash']+'/transaction')
+
+    def test_previous_unified_frontier_supplies_edges_without_replacing_legacy(self):
+        from counterpart_discovery import active_frontier
+        from genesis_checkpoint import signed
+        from tempfile import TemporaryDirectory
+        from indexer import publish
+        md='ff'*32
+        bounds={'anchor':ANCHOR,'master_digest':md,'target_timestamp':ANCHOR+3}
+        first={**edge('outgoing'),'peer_state':'historical_prefix_complete'}
+        second=edge('incoming')
+        snapshot=signed({**bounds,'version':1,'projection_digest':'00'*32,'edges':[edge('outgoing'),second]})
+        status=signed({**bounds,'version':1,'projection_digest':snapshot['projection_digest'],
+                       'frontier_digest':snapshot['digest']})
+        with TemporaryDirectory() as d:
+            folder=Path(d)
+            publish(snapshot,folder/'unified-frontier.json')
+            publish(status,folder/'unified-status.json')
+            active,unified_keys=active_frontier(folder,[first],md,ANCHOR+5,{A,B},{A: {'complete':True}}, {})
+            self.assertEqual(set(active),{'incoming-'+M['hash'],'outgoing-'+M['hash']})
+            self.assertEqual(unified_keys,{'incoming-'+M['hash']})
+            self.assertEqual(active['outgoing-'+M['hash']],first)
+            publish(signed({**bounds,'version':1,'frontier_digest':'ff'*32,'projection_digest':snapshot['projection_digest']}),
+                    folder/'unified-status.json')
+            with self.assertRaisesRegex(ValueError,'unified frontier checkpoint'):
+                active_frontier(folder,[first],md,ANCHOR+5,{A,B},{},{})
+
+    def test_unified_counterpart_origin_is_replayed_from_raw_evidence(self):
+        from counterpart_discovery import validate
+        from genesis_checkpoint import signed
+        md='ff'*32
+        original=edge('outgoing')
+        record=signed({'version':2,'anchor':ANCHOR,'master_digest':md,'edge':original,
+                       'target':ANCHOR+5,'raw':RAW,'counterpart':R,'origin_raw':RAW})
+        with patch('counterpart_discovery.compare',side_effect=[S,R]):
+            self.assertEqual(validate(record,None,md),R)
+        with patch('counterpart_discovery.compare',return_value={**S,'lt':100}):
+            with self.assertRaisesRegex(ValueError,'known endpoint identity mismatch'):
+                validate(record,None,md)
+
+    def test_previous_unified_edge_already_closed_by_current_rows_is_skipped(self):
+        from counterpart_discovery import active_frontier
+        from genesis_checkpoint import signed
+        from tempfile import TemporaryDirectory
+        from indexer import publish
+        md='ff'*32
+        boundary={'version':1,'anchor':ANCHOR,'master_digest':md,'target_timestamp':ANCHOR+3,
+                  'projection_digest':'00'*32}
+        frontier=signed({**boundary,'edges':[edge('outgoing')]})
+        with TemporaryDirectory() as d:
+            folder=Path(d)
+            publish(frontier,folder/'unified-frontier.json')
+            publish(signed({**boundary,'frontier_digest':frontier['digest']}),folder/'unified-status.json')
+            known={S['tx']:(A,S),R['tx']:(B,R)}
+            self.assertEqual(active_frontier(folder,[],md,ANCHOR+5,{A,B},{},{},known), ({},set()))
+
+    def test_real_counterpart_raw_replay_does_not_require_legacy_cursor(self):
+        import gzip,json
+        from counterpart_discovery import validate
+        from genesis_checkpoint import signed
+        fixture=Path(__file__).parent/'fixtures'/'frontier-prefix-evidence.json.gz'
+        record=json.loads(gzip.decompress(fixture.read_bytes()))['counterpart']
+        self.assertEqual(validate(record,None,record['master_digest']),record['counterpart'])
+        bad=signed({**{key:value for key,value in record.items() if key!='digest'},
+                    'edge':{**record['edge'],'amount_raw':str(int(record['edge']['amount_raw'])+1)}})
+        with self.assertRaisesRegex(ValueError,'frontier message identity mismatch'):
+            validate(bad,None,record['master_digest'])

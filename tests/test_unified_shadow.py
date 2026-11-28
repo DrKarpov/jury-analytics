@@ -29,3 +29,20 @@ class UnifiedTests(unittest.TestCase):
         o=Observations();o.ingest([(A,S),(B,R)])
         with self.assertRaisesRegex(ValueError,'changed existing movement'):
             assert_preserved(o.project({A}),{'events':[]})
+
+    def test_both_cursor_sources_get_attempts_under_full_queue(self):
+        from unified_shadow import cursor_work
+        peer=[('p1',1),('p2',2),('p3',3)]
+        holder=[('h1',9),('h2',10)]
+        self.assertEqual(list(cursor_work(peer,holder))[:4],
+                         [('peer','p1'),('holder','h1'),('peer','p2'),('holder','h2')])
+        self.assertEqual(list(cursor_work(peer,[])),[('peer','p1'),('peer','p2'),('peer','p3')])
+        self.assertEqual(next(cursor_work(peer,[('old',0)])),('holder','old'))
+
+    def test_coverage_uses_best_included_cursor_and_excludes_conflicts(self):
+        from unified_shadow import verified_cursors
+        reached={'tip_reached':True,'target':90,'last_observed_at':10}
+        unfinished={'tip_reached':False,'target':100,'last_observed_at':15}
+        excluded={'tip_reached':True,'target':105,'last_observed_at':20}
+        self.assertEqual(verified_cursors(([A],{A:reached}),([A],{A:unfinished}),([],{A:excluded})),
+                         {A:reached})

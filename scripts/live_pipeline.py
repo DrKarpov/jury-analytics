@@ -21,7 +21,7 @@ STAGES=(
     ('master','master_continuation.py',('--seconds','55'),80,
      'master/status.json',('master',),('pending_receipts',)),
     ('unified','unified_shadow.py',('--limit','6','--seconds','40'),185,
-     'unified-status.json',('peer-accounts','unified-status.json','unified-frontier.json','unified-pending.json','ledger-status.json','ledger-repair.json','execution-observations','execution-status.json','execution-pending.json','balance-diagnostic.json','holder-candidates','holder-prefixes','holder-accounts','holder-discovery-status.json','holder-discovery-pending.json','holder-cursor-pending.json','economic-status.json','economic-raw'),('peer_pending_failures','master_roots_without_rows')),
+     'unified-status.json',('peer-accounts','unified-status.json','unified-frontier.json','unified-pending.json','ledger-status.json','ledger-repair.json','execution-observations','execution-status.json','execution-pending.json','balance-diagnostic.json','holder-candidates','holder-prefixes','holder-accounts','holder-discovery-status.json','holder-discovery-pending.json','holder-cursor-pending.json','economic-status.json','economic-raw','master-wallet-prefixes','master-wallet-prefix-pending.json','master-wallet-accounts','master-wallet-cursor-pending.json'),('peer_pending_failures','holder_pending_failures','master_wallet_pending_failures','master_roots_without_rows')),
 )
 
 def require(ok,message):
@@ -52,6 +52,9 @@ def classify(name,status,failures):
     if status.get('capture_failure'):reasons['capture_failure']=status['capture_failure']
     if name=='master' and not status['target_reached']:reasons['target_reached']=False
     if name=='unified' and status.get('peer_projection_conflicts'):reasons['peer_projection_conflicts']=status['peer_projection_conflicts']
+    master_conflicts = status.get('master_wallet_prefixes', {}).get('projection_conflicts')
+    if name == 'unified' and master_conflicts:
+        reasons['master_wallet_projection_conflicts'] = master_conflicts
     return reasons
 
 def execute(store,report,runner=subprocess.run):
