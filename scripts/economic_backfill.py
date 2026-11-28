@@ -5,11 +5,11 @@ import time
 from functools import partial
 from pathlib import Path
 
-from dex_history import LIMIT, archive_batch, load_history, request_hashes
+from dex_history import LIMIT, archive_batch, load_history
 from economic_trace_store import archive_capture, capture_path, replay
 from genesis_checkpoint import checked, signed
 from indexer import hash_id, integer, publish
-from provider import request, tonapi_request
+from provider import request, request_transaction_batch, tonapi_request
 from recovery import read
 from urllib.error import HTTPError
 
@@ -72,7 +72,7 @@ def capture(folder, tonapi=tonapi_request, toncenter=request, *, limit=80, secon
     contract_error = None
     if wanted:
         try:
-            contract_rows = archive_batch(folder, wanted, request_hashes(toncenter, wanted), int(time.time()))
+            contract_rows = archive_batch(folder, wanted, request_transaction_batch(toncenter, wanted), int(time.time()))
         except (OSError, ValueError, KeyError, TypeError) as ex:
             contract_error = type(ex).__name__ + ': ' + str(ex)[:160]
 

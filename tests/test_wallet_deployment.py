@@ -80,3 +80,49 @@ class DeploymentTests(unittest.TestCase):
             with patch('wallet_deployment.replay',return_value={}):
                 with self.assertRaisesRegex(ValueError,'unexpectedly verifies'):
                     validate_saved(rec,W,r,'tip','master')
+
+    def test_batch_hash_capture_replays_real_activation(self):
+        import gzip,json
+        from wallet_deployment import capture_queued
+        from provider import transactions_by_hash
+        fixture=Path(__file__).parent/'fixtures'/'wallet-deployment-hash-batch.json.gz'
+        cases=json.loads(gzip.decompress(fixture.read_bytes()))
+        center_rows={x['row']['tx']:x['observation']['center']['transactions'][0] for x in cases}
+        requested=[]
+        def batch(endpoint, params):
+            requested.append((endpoint, len(params['hash'])))
+            return {'transactions':list(reversed(list(center_rows.values())))}
+        cached=transactions_by_hash(batch, [x['row']['tx'] for x in cases])
+        self.assertEqual(requested,[('transactions',2)])
+        for case in cases:
+            attempts=[]
+            def alternate(endpoint, params):
+                self.assertEqual(endpoint, 'blockchain/transactions/'+case['row']['tx'])
+                return case['observation']['alternate']
+            raw, verified=capture_queued(case['wallet'],case['row'],cached,
+                                         lambda *_: self.fail('unexpected legacy lookup'),alternate,attempts)
+            self.assertEqual(raw,case['observation'])
+            self.assertEqual(verified,case['proof'])
+            self.assertEqual(attempts[0]['method'],'transaction_hash_batch')
+
+    def test_batch_disagreement_falls_back_to_original_capture(self):
+        from wallet_deployment import capture_queued
+        r=row()
+        calls=[]
+        def center(ep,params):
+            calls.append(ep)
+            return {'transactions':[{}]}
+        def alternate(ep,params):
+            return {}
+        with patch('wallet_deployment.replay',side_effect=[ValueError('different row'),{}]):
+            _, result=capture_queued(W,r,{r['tx']:{}},center,alternate,[])
+        self.assertEqual(result,{})
+        self.assertEqual(calls,['transactionsByMessage'])
+
+    def test_activation_queue_keeps_new_wallets_moving_during_retry_backoff(self):
+        from wallet_deployment import deployment_queue
+        failed, fresh, missing = 'failed', 'fresh', 'missing'
+        rows=[(failed,row()),(fresh,row()),(missing,row(code_after=None))]
+        retry={failed:{'at':400,'tx':rows[0][1]['tx']}}
+        self.assertEqual([w for w,_ in deployment_queue(rows,retry,999)],[fresh,missing])
+        self.assertEqual([w for w,_ in deployment_queue(rows,retry,1000)],[fresh,failed,missing])

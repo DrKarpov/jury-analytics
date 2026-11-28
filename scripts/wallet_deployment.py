@@ -7,7 +7,7 @@ from functools import partial
 from pathlib import Path
 from genesis_checkpoint import ANCHOR,validate_master,validate_receipt,signed,checked
 from indexer import integer,publish
-from provider import request,tonapi_request,paired
+from provider import request,tonapi_request,paired,transactions_by_hash
 from recovery import read
 from wallet_history import load_wallets,graph,compare,successful
 from wallet_stateinit import require,inspect_record
@@ -64,6 +64,27 @@ def capture(wallet,row,center,alternate,attempts):
             attempts[-1]['error']=str(e)
             raise
 
+def capture_queued(wallet, row, batch, center, alternate, attempts):
+    tx_id = row['tx']
+    if tx_id in batch:
+        try:
+            raw = {
+                'center': {'transactions': [batch[tx_id]]},
+                'alternate': alternate('blockchain/transactions/' + tx_id, {}),
+            }
+            attempts.append({'method': 'transaction_hash_batch', 'raw': raw})
+            return raw, replay(wallet, row, raw)
+        except OSError as ex:
+            if getattr(ex, 'code', None) != 404:
+                raise
+            attempts.append({'method': 'transaction_hash_batch', 'error': str(ex)})
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as ex:
+            if not attempts:
+                attempts.append({'method': 'transaction_hash_batch'})
+            attempts[-1]['error'] = str(ex)
+    return capture(wallet, row, center, alternate, attempts)
+
+
 def code_observation(state,initial):
     # A state hash chain is not a complete proof of persistent data semantics.
     # Missing code or differing code is explicitly reported, never inferred.
@@ -105,6 +126,17 @@ def persist_observation(folder,wallet,row,tip_digest,master_digest,raw,initial,a
     publish(record,path)
     return record
 
+def deployment_queue(remaining, failures, now):
+    ready = [
+        (wallet, row) for wallet, row in remaining
+        if wallet not in failures or now - failures[wallet]['at'] >= 600
+    ]
+    return sorted(ready, key=lambda entry: (
+        entry[1].get('code_after') is None, entry[0] in failures,
+        failures.get(entry[0], {}).get('at', 0), entry[0],
+    ))
+
+
 def run(store,out,center=request,alternate=tonapi_request,limit=30,seconds=115,persist=False):
     require(1<=limit<=60 and 1<=seconds<=180,'invalid deployment audit budget')
     g=store/'genesis'/'v1';master=read(g/'master.json');messages=validate_master(master)
@@ -141,29 +173,51 @@ def run(store,out,center=request,alternate=tonapi_request,limit=30,seconds=115,p
     if persist and folder.exists():
         known={evidence_path(folder,w) for w,_ in queue}
         require(set(folder.glob('*.json'))<=known,'orphan activation checkpoint')
-    # Prioritize rows that actually expose historical code; then preserve
-    # missing-code observations once, without endlessly repeating the same lookup.
-    if persist:remaining.sort(key=lambda x:(x[1].get('code_after') is None,x[0]))
+    pending_path = folder.parent / 'pending.json'
+    pending = {}
+    if persist and pending_path.exists():
+        old = checked(read(pending_path))
+        require(old['version'] == 1 and old['master_digest'] == master['digest'] and old['anchor'] == ANCHOR,
+                'deployment retry checkpoint differs from anchor')
+        pending = {w: old['failures'][w] for w, row in remaining
+                   if w in old['failures'] and old['failures'][w]['tx'] == row['tx']}
+    ready = deployment_queue(remaining, pending, int(time.time())) if persist else remaining
     before_saved=len(saved);before_blocked=len(blocked)
     deadline=time.monotonic()+seconds
     if center is request:center=partial(center,deadline=deadline)
     if alternate is tonapi_request:alternate=partial(alternate,deadline=deadline)
     records=[];failures=[];attempted=0;stop=None
-    for w,row in remaining[:limit]:
+    work = ready[:limit]
+    batch, batch_error = {}, None
+    if persist and work:
+        try:
+            batch = transactions_by_hash(center, [row['tx'] for _, row in work])
+        except (OSError, ValueError, KeyError, TypeError) as ex:
+            batch_error = type(ex).__name__ + ': ' + str(ex)[:160]
+    for w,row in work:
         if time.monotonic()>=deadline:stop='budget';break
         attempted+=1;attempts=[]
-        try:raw,initial=capture(w,row,center,alternate,attempts)
+        try:raw,initial=capture_queued(w,row,batch,center,alternate,attempts)
         except OSError as e:
-            stop=type(e).__name__;failures.append({'wallet':w,'tx':row['tx'],'reason':str(e),'attempts':attempts});break
+            pending[w] = {'at':int(time.time()),'tx':row['tx'],'reason':str(e)[:160]}
+            failures.append({'wallet':w,'tx':row['tx'],'reason':str(e),'attempts':attempts})
+            if getattr(e, 'code', None) == 404:
+                continue
+            stop=type(e).__name__
+            break
         except (ValueError,KeyError,TypeError,AttributeError,IndexError) as e:
             failures.append({'wallet':w,'tx':row['tx'],'reason':str(e),'attempts':attempts})
             if persist and str(e)==BLOCKED_CODE and attempts and attempts[-1].get('error')==BLOCKED_CODE:
                 blocked[w]=persist_observation(folder,w,row,states[w]['tip_digest'],master['digest'],
                     attempts[-1]['raw'],None,attempts,'blocked_historical_code')
+                pending.pop(w, None)
+            else:
+                pending[w] = {'at':int(time.time()),'tx':row['tx'],'reason':str(e)[:160]}
             continue
         if persist:
             saved[w]=persist_observation(folder,w,row,states[w]['tip_digest'],master['digest'],
                 raw,initial,attempts,'matched')
+        pending.pop(w, None)
         records.append({'wallet':w,'activation':row,'chain_tip_digest':states[w]['tip_digest'],
                         'initial':initial,'code_observation':code_observation(states[w],initial),'raw':raw,'capture_method':attempts[-1]['method'],'attempts':attempts})
     summary={'anchor':ANCHOR,'master_digest':master['digest'],'root_wallets':len(roots),'linked_accounts':len(linked),
@@ -182,9 +236,12 @@ def run(store,out,center=request,alternate=tonapi_request,limit=30,seconds=115,p
              'verified_with_missing_code':sum(x['code_observation']['missing_code_rows']>0 for x in records),
              'capture_methods':dict(Counter(x['capture_method'] for x in records)),
              'first_attempt_errors':dict(Counter(x['attempts'][0]['error'] for x in records+failures if x['attempts'] and 'error' in x['attempts'][0])),
-             'stop_reason':stop,'scope':'Bounded linked non-mint initial activation and historical code observations; not owner persistence, block proof, balance or trade classification'}
+             'batch_returned':len(batch),'batch_error':batch_error,
+             'retry_deferred_candidates':len(remaining)-len(ready),'pending_activation_failures':len(pending),'stop_reason':stop,'scope':'Bounded linked non-mint initial activation and historical code observations; not owner persistence, block proof, balance or trade classification'}
     publish(signed({**summary,'records':records,'failures':failures,'unavailable':unavailable,'root_code_checks':root_checks}),out)
     if persist:
+        publish(signed({'version':1,'anchor':ANCHOR,'master_digest':master['digest'],'failures':pending}),
+                pending_path)
         publish(signed({**summary,'observation_digests':{w:x['digest'] for w,x in sorted({**saved,**blocked}.items())}}),
                 g/'wallet-deployment'/'status.json')
     print('LINKED DEPLOYMENT DIAGNOSTIC',json.dumps(summary,sort_keys=True),flush=True)

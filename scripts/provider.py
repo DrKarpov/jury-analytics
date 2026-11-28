@@ -91,3 +91,30 @@ def tonapi_request(endpoint, params, *, deadline=None):
         headers['Authorization'] = 'Bearer ' + os.environ['TONAPI_API_KEY']
     url = 'https://tonapi.io/v2/' + endpoint + '?' + urllib.parse.urlencode(params, doseq=True)
     return fetch_json(url, headers, attempts=3, timeout=25, deadline=deadline)
+
+
+def index_transaction_batch(raw, requested):
+    """Index a partial response by exact canonical hash, rejecting foreign rows."""
+    from indexer import hash_id
+
+    result = {}
+    requested = set(requested)
+    for tx in raw['transactions']:
+        identity = hash_id(tx['hash'])
+        if identity not in requested or identity in result:
+            raise ValueError('unrequested or repeated transaction in hash batch')
+        result[identity] = tx
+    return result
+
+
+def request_transaction_batch(fetch, ids):
+    if not 1 <= len(ids) <= 64 or len(set(ids)) != len(ids):
+        raise ValueError('invalid transaction hash batch size or duplicates')
+    return fetch('transactions', {
+        'hash': [base64.b64encode(bytes.fromhex(h)).decode('ascii') for h in ids],
+        'limit': len(ids),
+    })
+
+
+def transactions_by_hash(fetch, ids):
+    return index_transaction_batch(request_transaction_batch(fetch, ids), ids)
