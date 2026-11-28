@@ -13,6 +13,14 @@ on:
       - 'scripts/economic_bridge.py'
       - 'scripts/direct_transfer_adapter.py'
       - 'scripts/economic_raw.py'
+      - 'scripts/economic_backfill.py'
+      - 'scripts/economic_trace_store.py'
+      - 'scripts/dex_history.py'
+      - 'scripts/dex_settlement.py'
+      - 'scripts/ton_cell.py'
+      - 'tests/test_economic_backfill.py'
+      - 'tests/test_dex_settlement.py'
+      - 'tests/fixtures/toncenter-dex-transactions.json.gz'
       - 'scripts/raw_trace.py'
       - 'scripts/wallet_stateinit.py'
       - 'tests/fixtures/tonapi-economic-traces.json.gz'
@@ -112,6 +120,8 @@ jobs:
           python3 -m unittest discover -s source/tests -p test_delivery_journal.py -v
           python3 -m unittest discover -s source/tests -p test_economic_bridge.py -v
           python3 -m unittest discover -s source/tests -p test_direct_transfer_adapter.py -v
+          python3 -m unittest discover -s source/tests -p test_dex_settlement.py -v
+          python3 -m unittest discover -s source/tests -p test_economic_backfill.py -v
           python3 -m unittest discover -s source/tests -p test_execution_evidence.py -v
           python3 -m unittest discover -s source/tests -p test_balance_diagnostic.py -v
           python3 -m unittest discover -s source/tests -p test_holder_discovery.py -v

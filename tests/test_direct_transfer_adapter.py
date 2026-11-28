@@ -62,7 +62,7 @@ class RawTraceEvidenceTests(unittest.TestCase):
         self.assertEqual(outcome(self.compound, case).get('category'), 'unsupported')
         record = {**e['movement'], 'trace': self.compound, 'index_tx': e['indexed']['tx'],
                   'status': 'delivery_bound_no_economic_claim', 'claim': None}
-        history = SimpleNamespace(traces={self.compound: [e['indexed']]}, events=defaultdict(list))
+        history = SimpleNamespace(traces={self.compound: [e['indexed']]}, events=defaultdict(list), head='1' * 64, cutoff=1795884623)
         with tempfile.TemporaryDirectory() as d:
             first = run(Path(d), [record], history, e['observed'], fetch=lambda *_: case['raw'])
             second = run(Path(d), [record], history, e['observed'], fetch=lambda *_: self.fail('unexpected fetch'))
@@ -78,7 +78,7 @@ class RawTraceEvidenceTests(unittest.TestCase):
         e = case['evidence'][0]
         record = {**e['movement'], 'trace': self.direct, 'index_tx': e['indexed']['tx'],
                   'status': 'bound_transfer_claim', 'claim': {'kind': 'transfer'}}
-        history = SimpleNamespace(traces={self.direct: [e['indexed']]}, events=defaultdict(list))
+        history = SimpleNamespace(traces={self.direct: [e['indexed']]}, events=defaultdict(list), head='1' * 64, cutoff=1795884623)
         with tempfile.TemporaryDirectory() as d:
             store = Path(d)
             with patch('economic_raw.time.time', return_value=1795885000):

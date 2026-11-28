@@ -3,14 +3,17 @@ import time
 from collections import Counter, defaultdict, deque
 from functools import partial
 
+from dex_history import LIMIT as CONTRACT_LIMIT, load_history as load_contract_history
+from dex_settlement import inspect_settlements
 from direct_transfer_adapter import RULE, evaluate, unresolved
+from economic_backfill import PLAN_LIMIT, plan_record
+from economic_trace_store import ARCHIVE_VERSION, archive_capture, capture_path, replay
 from genesis_checkpoint import ANCHOR, checked, signed
 from indexer import digest, hash_id, publish
 from provider import tonapi_request
 from raw_trace import VerifiedTrace, bind_compared_endpoints, evidence, good, op
 from recovery import read
 
-ARCHIVE_VERSION = 2
 ROUTE_RULE = 'raw_route_inputs_v1'
 RETRY_SECONDS = 600
 TERMINAL = {'supported', 'unsupported', 'route_inputs_available'}
@@ -38,7 +41,7 @@ def candidates(records, history):
     return direct, routes
 
 
-def inspect_routes(raw, trace, legs, observed):
+def inspect_routes(raw, trace, legs, observed, contract_history=None):
     """Expose exact JURY edges for protocol adapters without asserting a swap."""
     result = {'rule': ROUTE_RULE, 'trace': trace, 'economic_kind': 'unknown',
               'paired_deliveries': [], 'unresolved_deliveries': {}, 'graph_issue_counts': {}}
@@ -73,52 +76,13 @@ def inspect_routes(raw, trace, legs, observed):
             issues[unresolved(ex)['category']] += 1
     causal_edges.sort(key=lambda x: (x['sender_tx'], x['recipient_tx'], x['message']))
     complete = not issues and not result['unresolved_deliveries']
+    result['settlement'] = inspect_settlements(graph, legs, observed, contract_history or {}) if complete else None
     return {**result, 'status': 'route_inputs_available' if complete else 'partial_route_inputs',
             'graph_issue_counts': dict(issues), 'causal_edges': causal_edges,
             'external_output_messages': [
                 {'sender_tx': tx_id, 'message': msg}
                 for tx_id, hashes in sorted(graph.external_outputs.items()) for msg in sorted(hashes)
             ]}
-
-
-def capture_path(folder, trace, revision):
-    return folder / 'observations' / trace / f'capture-{revision:08d}.json'
-
-
-def archive_capture(folder, trace, raw, observed_at, previous):
-    evidence(hash_id(trace) == trace, 'provider_format', 'invalid archive trace id')
-    raw_digest = digest(raw)
-    if previous and previous['raw_digest'] == raw_digest:
-        return previous, False
-    revision = previous['revision'] + 1 if previous else 0
-    record = signed({'version': ARCHIVE_VERSION, 'provider': 'tonapi/v2/traces', 'trace': trace,
-                     'revision': revision, 'previous_digest': previous['digest'] if previous else None,
-                     'observed_at': observed_at, 'raw_digest': raw_digest, 'raw': raw})
-    path = capture_path(folder, trace, revision)
-    evidence(not path.exists(), 'contradictory', 'raw observation revision already exists')
-    path.parent.mkdir(parents=True, exist_ok=True)
-    publish(record, path)
-    return record, True
-
-
-def replay(folder, traces):
-    active = {}
-    for trace_folder in sorted((folder / 'observations').glob('*')):
-        trace = trace_folder.name
-        if trace not in traces:
-            continue
-        previous = None
-        for revision, path in enumerate(sorted(trace_folder.glob('*.json'))):
-            record = checked(read(path))
-            evidence(record['version'] == ARCHIVE_VERSION and record['provider'] == 'tonapi/v2/traces' and
-                     record['trace'] == trace and record['revision'] == revision and
-                     record['previous_digest'] == (previous['digest'] if previous else None) and
-                     path == capture_path(folder, trace, revision) and record['raw_digest'] == digest(record['raw']),
-                     'contradictory', 'raw observation filename or lineage mismatch')
-            previous = record
-        if previous is not None:
-            active[trace] = previous
-    return active
 
 
 def select_queue(direct, routes, active, pending, verdicts, now):
@@ -160,12 +124,13 @@ def run(store, records, history, observed, fetch=tonapi_request, limit=6, second
     traces = set(direct) | set(routes)
     evidence(not (set(direct) & set(routes)), 'contradictory', 'competing raw adapter candidate')
     active = replay(folder, traces)
+    contract_history = load_contract_history(folder)
 
     def interpret(trace, raw):
         if trace in direct:
             movement, indexed = direct[trace]
             return evaluate(raw, trace, indexed, movement, observed)
-        return inspect_routes(raw, trace, routes[trace][0], observed)
+        return inspect_routes(raw, trace, routes[trace][0], observed, contract_history)
 
     def verdict(outcome):
         return outcome['category'] if outcome['status'] == 'unresolved' else outcome['status']
@@ -222,6 +187,28 @@ def run(store, records, history, observed, fetch=tonapi_request, limit=6, second
 
     direct_outcomes = {t: o for t, o in outcomes.items() if t in direct}
     route_outcomes = {t: {**o, 'venue_claims': routes[t][1]} for t, o in outcomes.items() if t in routes}
+    settlements = [proof for t in sorted(route_outcomes)
+                   for proof in (route_outcomes[t].get('settlement') or {}).get('proofs', [])]
+    contract_candidates = set()
+    for proof in settlements:
+        for role, tx_id in proof['contracts'].items():
+            if proof['historical_code'][role] != 'missing':
+                continue
+            if tx_id not in contract_history:
+                contract_candidates.add(tx_id)
+                continue
+            tx = contract_history[tx_id]
+            if not tx['account_state_before'].get('code_hash') and int(tx['prev_trans_lt']):
+                predecessor = hash_id(tx['prev_trans_hash'])
+                if predecessor not in contract_history:
+                    contract_candidates.add(predecessor)
+    if limit:
+        batch_queue = select_queue(direct, routes, restored, pending,
+                                   {t: verdict(o) for t, o in outcomes.items()}, now)
+        backfill = plan_record(history.head, history.cutoff,
+                               ((t, restored.get(t, {}).get('digest')) for t in batch_queue[:PLAN_LIMIT]),
+                               sorted(contract_candidates)[:CONTRACT_LIMIT])
+        publish(backfill, folder / 'backfill-plan.json')
     supported = sorted((o['proof'] for o in direct_outcomes.values() if o['status'] == 'supported'),
                        key=lambda x: x['movement_id'])
     evidence(len({x['movement_id'] for x in supported}) == len(supported),
@@ -246,6 +233,10 @@ def run(store, records, history, observed, fetch=tonapi_request, limit=6, second
                          'observed_traces': len(route_outcomes), 'available_traces': sum(
                              o['status'] == 'route_inputs_available' for o in route_outcomes.values()),
                          'status_counts': dict(Counter(verdict(o) for o in route_outcomes.values())),
+                         'settlement_legs_by_protocol': dict(Counter(p['protocol'] for p in settlements)),
+                         'settlement_legs_by_code_status': dict(Counter(p['historical_code_status'] for p in settlements)),
+                         'requested_contract_rows_pending': len(contract_candidates),
+                         'settlement_digest': digest(settlements),
                          'paired_deliveries': sum(len(o['paired_deliveries']) for o in route_outcomes.values()),
                          'result_digest': digest(route_outcomes), 'examples': [route_outcomes[t] for t in sorted(route_outcomes)[:2]]},
     }

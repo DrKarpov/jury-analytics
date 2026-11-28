@@ -4,6 +4,7 @@ from provider import address
 from discrepancy import tree_index
 from wallet_stateinit import boc
 from wallet_history import row
+from ton_cell import CellSlice, message_body
 
 TRANSFER, INTERNAL = '0x0f8a7ea5', '0x178d4519'
 
@@ -155,7 +156,7 @@ def outgoing_hashes(cells, node, width=15, prefix=0):
             **outgoing_hashes(cells, refs[1], rest - 1, (prefix << 1) | 1)}
 
 
-def transaction_messages(tx, tx_id):
+def transaction_messages(tx, tx_id, *, include_cells=False):
     """Check the serialized transaction and recover exact in/out message references."""
     try:
         cells, root_index = boc(bytes.fromhex(tx['raw']), allow_library_references=True)
@@ -181,12 +182,24 @@ def transaction_messages(tx, tx_id):
         outgoing = outgoing_hashes(cells, refs[-1]) if flags[1] == '1' else {}
     except ValueError as ex:
         raise TraceEvidenceError('provider_format', str(ex)) from ex
-    messages = {cell['hash'].hex(): cell['bits'] for cell in outgoing.values()}
+    messages = {cell['hash'].hex(): cell for cell in outgoing.values()}
     evidence(sorted(outgoing) == list(range(count)) and len(messages) == count,
              'contradictory', 'transaction outgoing dictionary differs from count')
-    internal = {h for h, bits in messages.items() if bits.startswith('0')}
-    external = {h for h, bits in messages.items() if bits.startswith('11')}
+    internal = {h for h, cell in messages.items() if cell['bits'].startswith('0')}
+    external = {h for h, cell in messages.items() if cell['bits'].startswith('11')}
     evidence(len(internal) + len(external) == count, 'provider_format', 'unsupported outgoing message type')
+    if include_cells:
+        state_update = cells[root['refs'][1]]
+        state = state_update['bits']
+        evidence(len(state) == 520 and state.startswith('01110010') and not state_update['refs'],
+                 'provider_format', 'unsupported transaction state update')
+        previous_lt = int(bits[580:644], 2)
+        evidence(previous_lt == integer(tx.get('prev_trans_lt', 0)) and
+                 (previous_lt == 0 or f'{int(bits[324:580], 2):064x}' == hash_id(tx['prev_trans_hash'])) and
+                 f'{int(state[8:264], 2):064x}' == hash_id(tx['state_update_old']) and
+                 f'{int(state[264:520], 2):064x}' == hash_id(tx['state_update_new']),
+                 'contradictory', 'transaction BOC predecessor or state differs')
+        return cells, inbound, messages
     return inbound, internal, external
 
 
@@ -235,6 +248,29 @@ class VerifiedTrace(Graph):
             item for item in declared if hash_id(item['hash']) in external
         ]
         return self.messages[tx_id]
+
+    def message_body(self, tx_id, emitted=None):
+        """Bind decoded TL-B input or external output to its transaction BOC."""
+        self.outputs(tx_id)
+        cells, inbound, outputs = transaction_messages(self.txs[tx_id], tx_id, include_cells=True)
+        if emitted is None:
+            wire, provider = inbound, self.txs[tx_id]['in_msg']
+        else:
+            evidence(emitted in self.external_outputs.get(tx_id, ()), 'contradictory', 'external output is absent')
+            reported = [m for m in self.messages[tx_id] if hash_id(m['hash']) == emitted]
+            evidence(len(reported) == 1, 'incomplete', 'external output body unavailable')
+            wire, provider = outputs[emitted], reported[0]
+        try:
+            source, destination, value, payload = message_body(cells, wire)
+            provider_cells, root = boc(bytes.fromhex(provider['raw_body']), allow_library_references=True)
+            reported = CellSlice(provider_cells, provider_cells[root])
+        except (TypeError, KeyError, ValueError) as ex:
+            raise TraceEvidenceError('provider_format', str(ex)) from ex
+        evidence(payload.identity() == reported.identity(), 'contradictory', 'transaction message body differs from provider')
+        evidence(source == peer(provider, 'source') and (destination is None or
+                 (destination == peer(provider, 'destination') and value == integer(provider['value']))),
+                 'contradictory', 'transaction message header differs from provider')
+        return payload, value
 
 
 def bind_compared_endpoints(graph, movement, observed):
