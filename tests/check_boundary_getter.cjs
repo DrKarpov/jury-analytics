@@ -1,36 +1,83 @@
 // Optional historical getter cross-check. Install @ton/core and @ton/sandbox outside the repo.
 const fs = require('node:fs');
+const path = require('node:path');
 const zlib = require('node:zlib');
 const assert = require('node:assert/strict');
-const { Cell, loadAccount } = require('@ton/core');
+const { Cell, loadAccount, TupleBuilder } = require('@ton/core');
 const { Blockchain } = require('@ton/sandbox');
+const { evidenceIO, MASTER_ACCOUNT } = require('../scripts/verify_boundary_proofs.cjs');
+
+async function dataset(input) {
+    if (fs.statSync(input).isFile()) {
+        const fixture = JSON.parse(zlib.gunzipSync(fs.readFileSync(input)));
+        return {time:fixture.block.gen_utime,walletCount:fixture.samples.length,cases:[
+            {...fixture.master,wallet:MASTER_ACCOUNT,expected:2000000000000000n},
+            ...fixture.samples.map(entry => ({...entry,expected:BigInt(entry.expected)})),
+        ]};
+    }
+    const { checked } = await evidenceIO();
+    const plan = checked(path.join(input,'plan.json'));
+    const tips = {[MASTER_ACCOUNT]:plan.master_tip,...plan.wallet_tips};
+    const cases = [];
+    for (const [wallet,row] of Object.entries(tips)) {
+        const directory = path.join(input,'observations',wallet.replace(':','_'));
+        if (!fs.existsSync(directory)) continue;
+        const head = fs.readdirSync(directory).filter(name => /^state-\d{8}\.json$/.test(name)).sort().at(-1);
+        if (!head) continue;
+        const record = checked(path.join(directory,head));
+        assert(record.account === wallet && record.plan_digest === plan.digest,'archive observation identity differs');
+        const expected = BigInt(wallet === MASTER_ACCOUNT ? plan.master_distributions_raw : plan.wallet_balances[wallet]);
+        cases.push({wallet,row,raw:record.raw,expected});
+    }
+    return {time:plan.boundary.time,walletCount:Object.keys(plan.wallet_tips).length,cases};
+}
 
 async function main() {
-    const fixture = JSON.parse(zlib.gunzipSync(fs.readFileSync(process.argv[2])));
-    const cases = [
-        { ...fixture.master, method:'get_jetton_data', expected:2000000000000000n },
-        ...fixture.samples.map(entry => ({...entry, method:'get_wallet_data', expected:BigInt(entry.expected)}))
-    ];
+    const input = process.argv[2];
+    assert(input,'usage: check_boundary_getter.cjs FIXTURE_OR_BOUNDARY_DIRECTORY');
+    const {time,walletCount,cases} = await dataset(input);
+    const chain = await Blockchain.create();
+    chain.now = time;
+    let verified = 0;
+    let zero = 0;
+    let sum = 0n;
+    let supply = null;
+    let masterAddress = null;
     for (const entry of cases) {
         const [state] = Cell.fromBoc(Buffer.from(entry.raw.state, 'hex'));
         const slice = state.beginParse();
         assert.equal(slice.loadBit(), true);
         const account = loadAccount(slice);
         slice.endParse();
-        assert.equal(state.hash().toString('hex'), entry.row.state_after);
-        assert.equal(account.storage.state.state.code.hash().toString('hex'), entry.row.code_after);
-        const chain = await Blockchain.create();
-        chain.now = fixture.block.gen_utime;
+        assert.equal(account.addr.toRawString(),entry.wallet);
+        assert.equal(state.hash(0).toString('hex'),entry.row.state_after);
+        assert.equal(account.storage.state.state.code.hash(0).toString('hex'),entry.row.code_after);
         await chain.setShardAccount(account.addr, {account, lastTransactionHash:0n, lastTransactionLt:0n});
-        const data = await chain.runGetMethod(account.addr, entry.method);
-        assert.equal(data.stackReader.readBigNumber(), entry.expected);
-        if (entry.method === 'get_wallet_data') {
-            assert(data.stackReader.readAddress());
-            assert.equal(data.stackReader.readAddress().toRawString(),
-                '-1:bf7e01ea11ccc2b302e99c112822f832aee254be7fd00ede5046379c63cc3796');
+        const isMaster = entry.wallet === MASTER_ACCOUNT;
+        const method = isMaster ? 'get_jetton_data' : 'get_wallet_data';
+        const data = await chain.runGetMethod(account.addr,method);
+        const amount = data.stackReader.readBigNumber();
+        assert.equal(amount,entry.expected,`ledger and TVM getter differ for ${entry.wallet}`);
+        if (isMaster) {
+            supply = amount;
+            masterAddress = account.addr;
         }
-        console.log(account.addr.toRawString(), entry.method, entry.expected.toString());
+        else {
+            const owner = data.stackReader.readAddress();
+            assert.equal(data.stackReader.readAddress().toRawString(),MASTER_ACCOUNT);
+            assert(masterAddress,'the master BOC is required for wallet address verification');
+            const input = new TupleBuilder();
+            input.writeAddress(owner);
+            const derived = await chain.runGetMethod(masterAddress,'get_wallet_address',input.build());
+            assert(derived.stackReader.readAddress().equals(account.addr),`master-derived wallet differs for ${entry.wallet}`);
+            verified++;
+            if (amount === 0n) zero++;
+            sum += amount;
+        }
     }
+    console.log(JSON.stringify({in_scope_wallets:walletCount,verified_wallets:verified,owner_wallet_matches:verified,
+        zero_balances:zero,
+        wallet_sum_raw:String(sum),master_supply_raw:supply?.toString() ?? null}));
 }
 main().catch(error => {
     console.error(error);

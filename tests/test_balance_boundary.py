@@ -7,7 +7,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from balance_boundary import block_boundary, capture_states, journal_at_block
 from boundary_account_state import inspect_account
+from capture_boundary_finality import capture
 from indexer import TOKEN
+from reconcile_boundary import reconcile
 
 FIXTURE = Path(__file__).parent / 'fixtures' / 'common-boundary-sample.json.gz'
 
@@ -17,6 +19,67 @@ def sample():
 
 
 class BalanceBoundaryTests(unittest.TestCase):
+    def test_boundary_reconciliation_requires_complete_membership_and_conserves_supply(self):
+        block = {'seqno':108169309}
+        shared = {'boundary':block, 'block_digest':'block'}
+        cohort = {**shared, 'plan_digest':'plan', 'observation_heads_digest':'heads'}
+        balances = {**cohort, 'digest':'balance', 'in_scope_wallets':2, 'observed_wallets':2,
+                    'compared_wallets':2, 'wallet_verdicts':{'equal':2}, 'observed_wallet_sum_raw':'80',
+                    'journal_wallet_sum_raw':'80', 'inflight_raw':'20', 'inflight_messages':1,
+                    'master':{'status':'equal', 'observed_raw':'100'}, 'observed_zero_balances':1,
+                    'historical_journal_digest':'journal', 'unresolved_journal_observations':{}}
+        merkle = {**cohort, 'digest':'merkle', 'verified_wallets':2, 'master_proof_verified':True, 'failures':{}}
+        finality = {**shared, 'digest':'finality', 'forward_links':1}
+        complete = reconcile(balances, merkle, finality)
+        self.assertEqual(complete['cohort_status'], 'reconciled')
+        self.assertEqual(reconcile({**balances, 'digest':'later-balance-run', 'elapsed_seconds':1.23},
+                                   merkle, finality), complete)
+        partial = {**balances, 'in_scope_wallets':3}
+        self.assertEqual(reconcile(partial, merkle, finality)['cohort_status'], 'pending')
+        bad_supply = {**balances, 'master':{'status':'equal', 'observed_raw':'99'}}
+        self.assertEqual(reconcile(bad_supply, merkle, finality)['cohort_status'], 'discrepancy')
+        with self.assertRaisesRegex(ValueError, 'observation_heads_digest'):
+            reconcile(balances, {**merkle, 'observation_heads_digest':'different'}, finality)
+
+    def test_finality_capture_pins_proof_and_signature_queries_to_exact_blocks(self):
+        import tempfile
+        from genesis_checkpoint import signed
+
+        data = sample()
+        fixture_path = FIXTURE.with_name('masterchain-finality-sample.json.gz')
+        fixture = json.loads(gzip.decompress(fixture_path.read_bytes()))
+        requested = []
+
+        def center(endpoint, params):
+            self.assertEqual(endpoint, 'blocks')
+            self.assertEqual(params['seqno'], fixture['key']['seqno'])
+            return fixture['key_center']
+
+        def alternate(endpoint, params):
+            if endpoint.startswith('blockchain/blocks/'):
+                self.assertIn(str(fixture['key']['seqno']), endpoint)
+                return fixture['key_alternate']
+            self.assertEqual(endpoint, 'liteserver/get_block_proof')
+            self.assertIn(fixture['key']['root_hash'], params['known_block'])
+            self.assertIn(fixture['target']['file_hash'], params['target_block'])
+            return fixture['raw']
+
+        def signatures(seqno, *, deadline):
+            requested.append(seqno)
+            return fixture['forward_signatures'][str(seqno)]
+
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / str(fixture['target']['seqno'])
+            archive.mkdir()
+            block = signed({'version':1, 'boundary':fixture['target'], 'center':data['center_block'],
+                            'alternate':{**data['block'], 'prev_key_block_seqno':fixture['key']['seqno']}})
+            (archive/'block.json').write_text(json.dumps(block))
+            evidence = capture(archive, center, alternate, signatures)
+            self.assertEqual(requested, [108250286])
+            self.assertEqual(evidence['block_digest'], block['digest'])
+            self.assertEqual(evidence['key'], fixture['key'])
+            self.assertFalse((archive/'finality.json').exists())
+
     def test_real_common_boundary_verifies_positive_zero_and_supply(self):
         data = sample()
         block = block_boundary(data['center_block'], data['block'])

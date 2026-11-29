@@ -40,9 +40,20 @@ function stateProof(encoded, block, latestTime) {
     assert.equal(proof.length, 2, 'expected block and state proofs');
     const blockCell = unwrap(proof[0]);
     const stateCell = unwrap(proof[1]);
+    checkBlockRoot(blockCell, block);
+    return checkStateUpdate(blockCell, stateCell, block, latestTime);
+}
+
+function checkBlockRoot(blockCell, block) {
     assert.equal(hash(blockCell), block.root_hash, 'block proof root differs');
-    assert.equal(blockCell.beginParse().loadUint(32), 0x11ef55aa, 'invalid block tag');
+    const header = blockCell.beginParse();
+    assert.equal(header.loadUint(32), 0x11ef55aa, 'invalid block tag');
+    assert.equal(header.loadInt(32), -239, 'unexpected network');
+    assert.equal(header.remainingBits, 0, 'invalid block root');
     assert.equal(blockCell.refs.length, 4, 'invalid block references');
+}
+
+function checkStateUpdate(blockCell, stateCell, block, latestTime) {
     const update = blockCell.refs[2];
     assert.equal(update.type, CellType.MerkleUpdate, 'block lacks a Merkle state update');
     const updateSlice = update.beginParse(true);
@@ -143,7 +154,7 @@ function canonicalEvidence(value, canonical) {
     return canonical(value);
 }
 
-async function verifyDirectory(folder) {
+async function evidenceIO() {
     const { canonical } = await import('../docs/integrity.mjs');
     function digest(value) {
         return createHash('sha256').update(canonicalEvidence(value,canonical)).digest('hex');
@@ -153,6 +164,22 @@ async function verifyDirectory(folder) {
         assert.equal(digest(payload),expected,'evidence digest mismatch');
         return { ...payload,digest:expected };
     }
+    function write(file, record, {exclusive=false}={}) {
+        const temp = file + '.' + process.pid + '.tmp';
+        try {
+            fs.writeFileSync(temp,JSON.stringify(record,(_, value) =>
+                typeof value === 'bigint' ? JSON.rawJSON(String(value)) : value)+'\n');
+            if (exclusive) fs.linkSync(temp,file);
+            else fs.renameSync(temp,file);
+        } finally {
+            fs.rmSync(temp,{force:true});
+        }
+    }
+    return {digest,checked,write};
+}
+
+async function verifyDirectory(folder) {
+    const { digest, checked, write } = await evidenceIO();
     const block = checked(path.join(folder,'block.json'));
     const plan = checked(path.join(folder,'plan.json'));
     assert.deepEqual(plan.boundary,block.boundary,'plan is pinned to a different block');
@@ -191,10 +218,7 @@ async function verifyDirectory(folder) {
         failures, scope:'Merkle path to the provider-corroborated master root; validator signatures not checked',
     };
     const status = {...payload,digest:digest(payload)};
-    const target = path.join(folder,'merkle-status.json');
-    const temp = target + '.' + process.pid + '.tmp';
-    fs.writeFileSync(temp,JSON.stringify(status)+'\n');
-    fs.renameSync(temp,target);
+    write(path.join(folder,'merkle-status.json'),status);
     return status;
 }
 
@@ -214,4 +238,7 @@ if (require.main === module) {
         process.exitCode = 1;
     });
 }
-module.exports = {verifyAccountProof,verifyDirectory,MASTER_ACCOUNT};
+module.exports = {
+    verifyAccountProof, verifyDirectory, MASTER_ACCOUNT,
+    blockId, readBoc, unwrap, checkBlockRoot, checkStateUpdate, evidenceIO,
+};

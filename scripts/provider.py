@@ -67,11 +67,23 @@ def paired(primary, alternate):
 
 
 def request(endpoint, params, *, deadline=None):
+    return toncenter_request(BASE, endpoint, params, deadline)
+
+
+def toncenter_request(base, endpoint, params, deadline):
     headers = {'Accept': 'application/json', 'User-Agent': 'JURY-Analytics/1.0'}
     if os.environ.get('TONCENTER_API_KEY'):
         headers['X-API-Key'] = os.environ['TONCENTER_API_KEY']
-    url = BASE + '/' + endpoint + '?' + urllib.parse.urlencode(params, doseq=True)
+    url = base + '/' + endpoint + '?' + urllib.parse.urlencode(params, doseq=True)
     return fetch_json(url, headers, attempts=5, timeout=35, deadline=deadline)
+
+
+def masterchain_signatures(seqno, *, deadline=None):
+    response = toncenter_request('https://toncenter.com/api/v2', 'getMasterchainBlockSignatures',
+                                 {'seqno':seqno}, deadline)
+    if response.get('ok') is not True or not isinstance(response.get('result'), dict):
+        raise ValueError('Toncenter did not return masterchain signatures')
+    return response['result']
 
 
 def normalized(row):

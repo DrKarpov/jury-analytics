@@ -147,7 +147,11 @@ Genesis получает до 60 активаций одним запросом 
 
 Сырые ответы liteserver с BOC и proof записываются по адресу в `genesis/v1/balance-boundary/<seqno>/observations/`. Повтор проверяет версии по SHA-256, сопоставляет хеш состояния и код с исторической транзакцией, проверенной двумя провайдерами, затем декодирует ожидаемую версию кода. Временные ошибки остаются в очереди. Изменение плана на уже закреплённом блоке останавливает запись в прежнюю линию доказательств.
 
-`verify_boundary_proofs.cjs` независимо проверяет Merkle-пути от закреплённого master root до shard descriptor, shard state и точного листа аккаунта. Сверяются хеш BOC, последняя транзакция и LT. `status.json` содержит сравнение сумм, `merkle-status.json` — проверку включения. Совпадающие hash плана, блока и заголовков наблюдений связывают результаты. Проверка подписей валидаторов и доказательство полноты множества кошельков остаются отдельными требованиями. [Официальный TON TL-B](https://github.com/ton-blockchain/ton/blob/master/crypto/block/block.tlb)
+`verify_boundary_proofs.cjs` независимо проверяет Merkle-пути от закреплённого master root до shard descriptor, shard state и точного листа аккаунта. Сверяются хеш BOC, последняя транзакция и LT. `status.json` содержит сравнение сумм, `merkle-status.json` — проверку включения. [Официальный TON TL-B](https://github.com/ton-blockchain/ton/blob/master/crypto/block/block.tlb)
+
+`capture_boundary_finality.py` сохраняет ответы для более раннего ключевого блока и цепочки доказательств. `verify_boundary_finality.cjs` проверяет набор и вес валидаторов, обычные подписи или финальные голоса Simplex и Merkle-путь предыдущего блока, если цепочка содержит обратную связь. Он публикует `finality.json` только после успешной проверки, а `finality-status.json` пересчитывает без сети. Начальный ключевой блок согласован между Toncenter и TonAPI. [Правила проверки TON](https://github.com/ton-blockchain/ton/blob/master/crypto/block/check-proof.cpp) · [Форматы подписей TON](https://github.com/ton-blockchain/ton/blob/master/crypto/block/signature-set.cpp)
+
+`reconcile_boundary.py` связывает отчёты по границе, плану и архиву наблюдений. `reconciliation-status.json` отмечает `reconciled`, когда все известные исторические кошельки прошли сравнение и Merkle-проверку, а их сумма с доставками в пути совпала с доказанным supply. При частичном охвате виден `pending`, при расхождениях — `discrepancy`. Область отчёта ограничена исторической когортой и закреплённой границей.
 
 Локально для отдельной копии `data`:
 
@@ -155,8 +159,14 @@ Genesis получает до 60 активаций одним запросом 
 npm ci --prefix tools/ton-proof --ignore-scripts
 python3 scripts/balance_boundary.py --store /path/to/data --evidence /path/to/output --limit 30
 node scripts/verify_boundary_proofs.cjs /path/to/output
+folder=/path/to/output/108169309
+candidate=$(mktemp)
+python3 scripts/capture_boundary_finality.py "$folder" > "$candidate"
+node scripts/verify_boundary_finality.cjs "$folder" "$candidate"
+python3 scripts/reconcile_boundary.py "$folder"
+rm -f "$candidate"
 ```
 
-Для холодного повтора используйте тот же источник, архив и `--limit 0`. Ручной workflow `balance-boundary.yml` на `main` сохраняет до двух порций, проверяя целостность между ними и используя общий writer lock. Значения этого этапа не переключают публичную аналитику.
+Для холодного повтора используйте тот же источник, архив и `--limit 0`. Запустите проверку финальности без аргумента `candidate`, затем пересчитайте сводку. Ручной workflow `balance-boundary.yml` на `main` сохраняет до двух порций, проверяя целостность между ними и используя общий writer lock. Он записывает доказательство финальности и сводку после чекпойнтов состояний.
 
-Независимая проверка getter на сохранённых BOC выполняется командой `node tests/check_boundary_getter.cjs tests/fixtures/common-boundary-sample.json.gz`. Для неё в изолированный временный каталог устанавливаются `@ton/core@0.63.1` и `@ton/sandbox@0.45.0`; `NODE_PATH` указывает на его `node_modules`. Для сбора и проверки Merkle-путей sandbox не нужен.
+Независимая проверка TVM на сохранённых BOC выполняется командой `node tests/check_boundary_getter.cjs "$folder"`. Она запускает `get_wallet_data`, `get_jetton_data` и `get_wallet_address`, чтобы проверить остатки, supply и точное соответствие адреса каждому владельцу на этой границе. Тот же скрипт принимает `tests/fixtures/common-boundary-sample.json.gz`. Для этой проверки установите `@ton/core@0.63.1` и `@ton/sandbox@0.45.0` в изолированный временный каталог и укажите его `node_modules` в `NODE_PATH`.
