@@ -119,6 +119,29 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(result,{})
         self.assertEqual(calls,['transactionsByMessage'])
 
+    def test_exact_missing_code_observation_does_not_repeat_provider_requests(self):
+        from wallet_deployment import capture_queued
+        r=row(code_after=None)
+        original={'account_state_after':{'code_hash':None}}
+        for cached, method, expected_center_calls in (({r['tx']:original},'transaction_hash_batch',[]),
+                                                      ({},'message',['transactionsByMessage'])):
+            center_calls=[]
+            alternate_calls=[]
+            def center(ep,params):
+                center_calls.append(ep)
+                return {'transactions':[original]}
+            def alternate(ep,params):
+                alternate_calls.append(ep)
+                return {'transaction':r['tx']}
+            attempts=[]
+            with patch('wallet_deployment.compare',return_value=r):
+                with self.assertRaisesRegex(ValueError,BLOCKED_CODE):
+                    capture_queued(W,r,cached,center,alternate,attempts)
+            self.assertEqual(center_calls,expected_center_calls)
+            self.assertEqual(len(alternate_calls),1)
+            self.assertEqual([a['method'] for a in attempts],[method])
+            self.assertEqual(attempts[-1]['error'],BLOCKED_CODE)
+
     def test_activation_queue_keeps_new_wallets_moving_during_retry_backoff(self):
         from wallet_deployment import deployment_queue
         failed, fresh, missing = 'failed', 'fresh', 'missing'
@@ -126,3 +149,8 @@ class DeploymentTests(unittest.TestCase):
         retry={failed:{'at':400,'tx':rows[0][1]['tx']}}
         self.assertEqual([w for w,_ in deployment_queue(rows,retry,999)],[fresh,missing])
         self.assertEqual([w for w,_ in deployment_queue(rows,retry,1000)],[fresh,failed,missing])
+
+    def test_legacy_budget_stop_is_eligible_for_the_next_slice(self):
+        from wallet_deployment import deployment_queue
+        waiting={'at':400,'tx':row()['tx'],'reason':'provider request budget exhausted'}
+        self.assertEqual(deployment_queue([(W,row())],{W:waiting},401),[(W,row())])

@@ -1,11 +1,13 @@
-// Optional historical getter cross-check. Install @ton/core and @ton/sandbox outside the repo.
+// Independent historical getter cross-check using the pinned TON proof tools.
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const assert = require('node:assert/strict');
-const { Cell, loadAccount, TupleBuilder } = require('@ton/core');
-const { Blockchain } = require('@ton/sandbox');
+const { createRequire } = require('node:module');
 const { evidenceIO, MASTER_ACCOUNT } = require('../scripts/verify_boundary_proofs.cjs');
+const localRequire = createRequire(path.join(__dirname,'../tools/ton-proof/package.json'));
+const { Cell, loadAccount, TupleBuilder } = localRequire('@ton/core');
+const { Blockchain } = localRequire('@ton/sandbox');
 
 async function dataset(input) {
     if (fs.statSync(input).isFile()) {

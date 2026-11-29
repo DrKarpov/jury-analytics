@@ -18,11 +18,13 @@ jobs:
         with:
           node-version: '22'
       - run: python3 -m unittest discover -s tests -v
-      - name: Verify historical masterchain finality and account Merkle proofs
+      - name: Verify TON finality, account proofs and historical TVM replay
         run: |
           npm ci --prefix tools/ton-proof --ignore-scripts --no-audit --no-fund
           node tests/boundary_proofs.test.cjs
           node tests/masterchain_finality.test.cjs
+          node tests/intermediate_state.test.cjs
+          node tests/check_boundary_getter.cjs tests/fixtures/common-boundary-sample.json.gz
       - run: node tests/analytics.test.mjs && node tests/wallets.test.mjs && node tests/integrity.test.mjs && node tests/cost-basis.test.mjs && for f in docs/*.mjs; do node --check "$f"; done
 
       - run: pip install playwright==1.51.0

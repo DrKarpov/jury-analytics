@@ -5,6 +5,8 @@ from http.client import IncompleteRead
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 BASE='https://toncenter.com/api/v3'
+LEGACY_BASE='https://toncenter.com/api/v2'
+BUDGET_EXHAUSTED='provider request budget exhausted'
 MASTER='Ef-_fgHqEczCswLpnBEoIvgyruJUvn_QDt5QRjecY8w3lr2i'
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -37,7 +39,7 @@ def fetch_json(url, headers, attempts, timeout, deadline):
     for attempt in range(attempts):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError('provider request budget exhausted')
+            raise TimeoutError(BUDGET_EXHAUSTED)
         try:
             with urllib.request.urlopen(req, timeout=min(timeout, remaining)) as response:
                 payload = json.load(response)
@@ -79,7 +81,7 @@ def toncenter_request(base, endpoint, params, deadline):
 
 
 def masterchain_signatures(seqno, *, deadline=None):
-    response = toncenter_request('https://toncenter.com/api/v2', 'getMasterchainBlockSignatures',
+    response = toncenter_request(LEGACY_BASE, 'getMasterchainBlockSignatures',
                                  {'seqno':seqno}, deadline)
     if response.get('ok') is not True or not isinstance(response.get('result'), dict):
         raise ValueError('Toncenter did not return masterchain signatures')

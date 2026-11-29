@@ -169,4 +169,16 @@ rm -f "$candidate"
 
 Для холодного повтора используйте тот же источник, архив и `--limit 0`. Запустите проверку финальности без аргумента `candidate`, затем пересчитайте сводку. Ручной workflow `balance-boundary.yml` на `main` сохраняет до двух порций, проверяя целостность между ними и используя общий writer lock. Он записывает доказательство финальности и сводку после чекпойнтов состояний.
 
-Независимая проверка TVM на сохранённых BOC выполняется командой `node tests/check_boundary_getter.cjs "$folder"`. Она запускает `get_wallet_data`, `get_jetton_data` и `get_wallet_address`, чтобы проверить остатки, supply и точное соответствие адреса каждому владельцу на этой границе. Тот же скрипт принимает `tests/fixtures/common-boundary-sample.json.gz`. Для этой проверки установите `@ton/core@0.63.1` и `@ton/sandbox@0.45.0` в изолированный временный каталог и укажите его `node_modules` в `NODE_PATH`.
+Независимая проверка TVM на сохранённых BOC выполняется командой `node tests/check_boundary_getter.cjs "$folder"`. Она запускает `get_wallet_data`, `get_jetton_data` и `get_wallet_address`, чтобы проверить остатки, supply и точное соответствие адреса каждому владельцу на этой границе. Тот же скрипт принимает `tests/fixtures/common-boundary-sample.json.gz`. Версии `@ton/core` и `@ton/sandbox` закреплены в `tools/ton-proof/package-lock.json`.
+
+### Промежуточное состояние кошелька внутри shard-блока
+
+Для конкретной сохранённой транзакции `capture_wallet_intermediate.py` находит начало цепочки кошелька в её shard-блоке. Скрипт получает исходные BOC и конфигурацию TON. Для активного кошелька он принимает состояние предыдущего мастер-блока только при совпадении с хешем до первой транзакции. Для первой активации с сохранённым доказательством он повторно проверяет этот BOC и запрашивает только заголовок блока и конфигурацию.
+
+```sh
+npm ci --prefix tools/ton-proof --ignore-scripts
+python3 scripts/capture_wallet_intermediate.py --store /path/to/data --wallet "$wallet" --tx "$tx" > candidate.json
+node scripts/replay_wallet_intermediate.cjs candidate.json > replay.json
+```
+
+Replay проверяет digest входа, хеш каждой исходной и восстановленной транзакции, связь предшественников и точные хеши состояний до и после. Для известного кода JURY он извлекает владельца из восстановленных данных. Подход подтверждает промежуточные состояния относительно сохранённых строк сравнения двух провайдеров. Массовый сбор и подтверждение включения каждой конкретной транзакции в блок остаются следующими задачами. [Эмулятор транзакций TON](https://github.com/ton-blockchain/ton/blob/master/emulator/transaction-emulator.cpp)

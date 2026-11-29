@@ -7,10 +7,12 @@ from functools import partial
 from pathlib import Path
 from genesis_checkpoint import ANCHOR,validate_master,validate_receipt,signed,checked
 from indexer import integer,publish
-from provider import request,tonapi_request,paired,transactions_by_hash
+from provider import BUDGET_EXHAUSTED,request,tonapi_request,paired,transactions_by_hash
 from recovery import read
 from wallet_history import load_wallets,graph,compare,successful
 from wallet_stateinit import require,inspect_record
+
+BLOCKED_CODE='activation historical code_after hash missing'
 
 def activation(state):
     rows=state.get('rows',[])
@@ -35,7 +37,7 @@ def replay(wallet,row,raw):
     require(row['in'] and row['in']['destination']==wallet and row['in']['bounced'] is False,'wrong activation message')
     proof={'wallet':wallet,'message':row['in']['hash'],'recipient_tx':row['tx']}
     c_after=c[0].get('account_state_after') or {}
-    require(c_after.get('code_hash') is not None,'activation historical code_after hash missing')
+    require(c_after.get('code_hash') is not None,BLOCKED_CODE)
     try:return inspect_record({'raw':raw},proof)
     except (ValueError,KeyError,TypeError,AttributeError,IndexError) as e:
         raise ValueError('activation StateInit: '+str(e)) from e
@@ -49,6 +51,9 @@ def capture(wallet,row,center,alternate,attempts):
     try:return raw,replay(wallet,row,raw)
     except (ValueError,KeyError,TypeError,AttributeError,IndexError) as e:
         attempts[-1]['error']=str(e)
+        if str(e)==BLOCKED_CODE:
+            # The full compared row already matched, including the missing code hash.
+            raise
         # Query the exact LT via the same account endpoints used in the
         # original chain traversal. Do not splice fields from different
         # responses or relax exact normalized row agreement.
@@ -82,6 +87,8 @@ def capture_queued(wallet, row, batch, center, alternate, attempts):
             if not attempts:
                 attempts.append({'method': 'transaction_hash_batch'})
             attempts[-1]['error'] = str(ex)
+            if str(ex) == BLOCKED_CODE:
+                raise
     return capture(wallet, row, center, alternate, attempts)
 
 
@@ -94,8 +101,6 @@ def code_observation(state,initial):
     missing=sum(r.get('code_after') is None for r in live)
     inactive=sum(r['after']!='active' for r in rows)
     return {'active_rows':len(live),'different_code_rows':changes,'missing_code_rows':missing,'inactive_rows':inactive,'chain_complete':state['complete']}
-
-BLOCKED_CODE='activation historical code_after hash missing'
 
 def evidence_path(folder,wallet):
     return folder/(wallet.replace(':','_')+'.json')
@@ -129,7 +134,8 @@ def persist_observation(folder,wallet,row,tip_digest,master_digest,raw,initial,a
 def deployment_queue(remaining, failures, now):
     ready = [
         (wallet, row) for wallet, row in remaining
-        if wallet not in failures or now - failures[wallet]['at'] >= 600
+        if (wallet not in failures or failures[wallet].get('reason') == BUDGET_EXHAUSTED or
+            now - failures[wallet]['at'] >= 600)
     ]
     return sorted(ready, key=lambda entry: (
         entry[1].get('code_after') is None, entry[0] in failures,
@@ -199,6 +205,9 @@ def run(store,out,center=request,alternate=tonapi_request,limit=30,seconds=115,p
         attempted+=1;attempts=[]
         try:raw,initial=capture_queued(w,row,batch,center,alternate,attempts)
         except OSError as e:
+            if isinstance(e,TimeoutError) and (str(e) == BUDGET_EXHAUSTED or time.monotonic() >= deadline):
+                stop='budget'
+                break
             pending[w] = {'at':int(time.time()),'tx':row['tx'],'reason':str(e)[:160]}
             failures.append({'wallet':w,'tx':row['tx'],'reason':str(e),'attempts':attempts})
             if getattr(e, 'code', None) == 404:
