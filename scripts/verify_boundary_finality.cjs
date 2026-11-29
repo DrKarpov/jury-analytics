@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const { createHash, createPublicKey, verify } = require('node:crypto');
 const { createRequire } = require('node:module');
 const path = require('node:path');
-const { blockId, readBoc, unwrap, checkBlockRoot, checkStateUpdate, evidenceIO } =
+const { blockId, merkleRoot, checkBlockRoot, checkStateUpdate, masterBlockExtra, evidenceIO } =
     require('./verify_boundary_proofs.cjs');
 const localRequire = createRequire(path.join(__dirname,'../tools/ton-proof/package.json'));
 const { Dictionary, crc32c, loadShardIdent } = localRequire('@ton/core');
@@ -28,12 +28,6 @@ function masterId(block) {
     assert(block.workchain === -1 && block.shard === MASTER_SHARD && block.seqno <= 0xffffffff,
         'invalid masterchain block ID');
     return identity;
-}
-
-function merkleRoot(encoded) {
-    const roots = readBoc(encoded);
-    assert.equal(roots.length,1,'expected one Merkle proof root');
-    return unwrap(roots[0]);
 }
 
 function blockHeader(encoded, block) {
@@ -63,13 +57,7 @@ function blockHeader(encoded, block) {
 }
 
 function keyConfig(root) {
-    const extra = root.refs[3].beginParse();
-    assert.equal(extra.loadUint(32),0x4a33f6fd,'invalid block extra tag');
-    extra.skip(512); // Random seed and creator.
-    for (let i=0; i<3; i++) extra.loadRef();
-    assert(extra.loadBit(),'key block lacks masterchain extra');
-    const master = extra.loadRef().beginParse();
-    assert.equal(master.loadUint(16),0xcca5,'invalid masterchain block extra');
+    const master = masterBlockExtra(root);
     assert(master.loadBit(),'block extra lacks key-block configuration');
     if (master.loadBit()) master.loadRef(); // Shard hashes.
     if (master.loadBit()) master.loadRef(); // Shard fees.

@@ -1,5 +1,6 @@
 /* Reconstruct intermediate JURY states from exact transaction BOCs in one shard block. */
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { blockId, evidenceIO, MASTER_ACCOUNT } = require('./verify_boundary_proofs.cjs');
@@ -62,7 +63,7 @@ function inspectState(encoded, expected, wallet) {
         account_boc:cell.toBoc().toString('base64')}};
 }
 
-async function replay(evidence) {
+async function replay(evidence, executor) {
     assert.equal(evidence.version,1,'unsupported intermediate evidence version');
     assert(Array.isArray(evidence.transactions) && evidence.transactions.length > 0,'empty transaction sequence');
     const wallet = Address.parseRaw(evidence.wallet);
@@ -92,7 +93,7 @@ async function replay(evidence) {
     let state = beginCell().storeRef(initialAccount).storeUint(first.tx.prevTransactionHash,256)
         .storeUint(first.tx.prevTransactionLt,64).endCell();
     const seed = Buffer.from(rawBlock.rand_seed,'hex');
-    const tvm = await Executor.create();
+    const tvm = executor ?? await Executor.create();
     const states = [];
     let previous = null;
     for (const entry of transactions) {
@@ -117,13 +118,41 @@ async function replay(evidence) {
         scope:'exact transaction and account hashes relative to supplied independently compared history rows'};
 }
 
+async function replayArchive(directory) {
+    const {checked,digest} = await evidenceIO();
+    const files = fs.readdirSync(directory).filter(name => /^-?\d+_[0-9a-f]{64}\.json$/.test(name)).sort();
+    const tvm = await Executor.create();
+    const heads = {};
+    let masterDigest = null;
+    let verifiedStates = 0;
+    for (const name of files) {
+        const record = checked(path.join(directory,name));
+        assert(record.version === 1 && typeof record.master_digest === 'string' && HASH.test(record.master_digest),
+            'invalid archived wallet evidence');
+        masterDigest ??= record.master_digest;
+        assert.equal(record.master_digest,masterDigest,'archived wallet master checkpoint differs');
+        const {digest:evidenceDigest,...evidence} = record.evidence;
+        assert.equal(digest(evidence),evidenceDigest,'archived input digest differs');
+        assert.equal(evidence.wallet.replace(':','_')+'.json',name,'archived wallet identity differs');
+        const result = await replay(evidence,tvm);
+        assert.deepEqual(result,record.replay,`archived intermediate replay differs for ${evidence.wallet}`);
+        heads[evidence.wallet] = record.digest;
+        verifiedStates += result.states.length;
+    }
+    const summary = {version:1,master_digest:masterDigest,verified_wallets:files.length,
+        verified_states:verifiedStates,archive_heads_digest:digest(heads)};
+    return {...summary,digest:digest(summary)};
+}
+
 if (require.main === module) {
     const file = process.argv[2];
-    assert(file,'usage: replay_wallet_intermediate.cjs EVIDENCE_JSON');
-    evidenceIO().then(({checked}) => replay(checked(file))).then(result => console.log(JSON.stringify(result))).catch(error => {
+    assert(file,'usage: replay_wallet_intermediate.cjs EVIDENCE_JSON_OR_ARCHIVE');
+    const result = fs.statSync(file).isDirectory() ? replayArchive(file) :
+        evidenceIO().then(({checked}) => replay(checked(file)));
+    result.then(report => console.log(JSON.stringify(report))).catch(error => {
         console.error(error);
         process.exitCode = 1;
     });
 }
 
-module.exports = { replay };
+module.exports = { replay, replayArchive };

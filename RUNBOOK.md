@@ -181,4 +181,18 @@ python3 scripts/capture_wallet_intermediate.py --store /path/to/data --wallet "$
 node scripts/replay_wallet_intermediate.cjs candidate.json > replay.json
 ```
 
-Replay проверяет digest входа, хеш каждой исходной и восстановленной транзакции, связь предшественников и точные хеши состояний до и после. Для известного кода JURY он извлекает владельца из восстановленных данных. Подход подтверждает промежуточные состояния относительно сохранённых строк сравнения двух провайдеров. Массовый сбор и подтверждение включения каждой конкретной транзакции в блок остаются следующими задачами. [Эмулятор транзакций TON](https://github.com/ton-blockchain/ton/blob/master/emulator/transaction-emulator.cpp)
+Replay проверяет digest входа, хеш каждой исходной и восстановленной транзакции, связь предшественников и точные хеши состояний до и после. Для известного кода JURY он извлекает владельца из восстановленных данных. Подход подтверждает промежуточные состояния относительно сохранённых строк сравнения двух провайдеров. [Эмулятор транзакций TON](https://github.com/ton-blockchain/ton/blob/master/emulator/transaction-emulator.cpp)
+
+Для случая с прямой связью shard-блока с мастер-блоком сохраните ответы TonAPI `get_shard_block_proof` и `list_block_transactions` для полного идентификатора shard-блока. Для списка используйте `mode=167`, адрес кошелька, LT перед первой нужной транзакцией и число транзакций в префиксе. Подготовьте архив финальности для `masterchain_id` из первого ответа. Команда ниже проверит подписи, оба Merkle-пути и TVM replay в одном прогоне. Цепочки shard-предшественников остаются открытым классом. [Официальная схема liteserver](https://github.com/ton-blockchain/ton/blob/master/tl/generate/scheme/lite_api.tl)
+
+```sh
+node scripts/verify_wallet_inclusion.cjs "$master_archive" candidate.json shard-proof.json transaction-proof.json
+```
+
+Для каталога с архивом подтверждённых активаций `replay_wallet_intermediate.cjs` заново проверяет все BOC и сверяет результаты с сохранёнными. Сводка связывает проверенные файлы по digest. Сравнение владельцев при активации и на общей границе принимает именно этот результат повтора.
+
+```sh
+node scripts/replay_wallet_intermediate.cjs "$activation_archive" > activation-replay.json
+python3 scripts/reconcile_wallet_owners.py --store /path/to/data --boundary "$folder" \
+  --activations "$activation_archive" --replay-summary activation-replay.json
+```

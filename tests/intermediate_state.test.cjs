@@ -1,11 +1,14 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const {tmpdir} = require('node:os');
 const {test} = require('node:test');
 const {gunzipSync} = require('node:zlib');
 const modulePath = '../scripts/replay_wallet_intermediate.cjs';
 const fixture = JSON.parse(gunzipSync(fs.readFileSync(path.join(__dirname,
-    'fixtures/historical-intermediate-sample.json.gz'))));
+    'fixtures/historical-intermediate-sample.json.gz'))), (_,value,context) =>
+    typeof value === 'number' && !Number.isSafeInteger(value) && /^-?\d+$/.test(context?.source) ?
+        BigInt(context.source) : value);
 const walletCode = '4b8b6932a0f8207b9e6c63a23418141cdb08cd95caec88007b0559d57b168835';
 
 test('replays both real transactions in one shard block and recovers missing historical code', async () => {
@@ -48,4 +51,44 @@ test('rejects foreign blocks, changed state identities and reordered transaction
     changed.transactions[0].row.state_after = '00'.repeat(32);
     await assert.rejects(replay(changed),/saved state update differs/);
     await assert.rejects(replay({...fixture,transactions:[...fixture.transactions].reverse()}),/missing initial account BOC/);
+});
+
+test('the replayed transactions are authenticated by the shard block and master descriptor', () => {
+    const { verifyInclusion } = require('../scripts/verify_wallet_inclusion.cjs');
+    const master = fixture.shard_proof.masterchain_id;
+    const result = verifyInclusion(fixture, master, fixture.shard_proof, fixture.transaction_proof);
+    assert.equal(result.master_seqno,106724840);
+    assert.deepEqual(result.transactions,fixture.transactions.map(({row}) => row.tx));
+    assert.throws(() => verifyInclusion(fixture,{...master,root_hash:'00'.repeat(32)},
+        fixture.shard_proof,fixture.transaction_proof), /master block differs/);
+    const modified = structuredClone(fixture);
+    modified.transactions[0].row.tx='00'.repeat(32);
+    assert.throws(() => verifyInclusion(modified,master,fixture.shard_proof,fixture.transaction_proof),
+        /transaction hash differs/);
+});
+
+test('a saved activation archive cold-replays its transactions and rejects a changed result', async () => {
+    const {evidenceIO} = require('../scripts/verify_boundary_proofs.cjs');
+    const {replay, replayArchive} = require(modulePath);
+    const {digest,write} = await evidenceIO();
+    const folder=fs.mkdtempSync(path.join(tmpdir(),'jury-intermediate-'));
+    const {version,wallet,block,config_master_seqno,config,transactions,initial_account_boc} = fixture;
+    const payload={version,wallet,block,config_master_seqno,config,transactions,initial_account_boc};
+    const evidence={...payload,digest:digest(payload)};
+    const file=path.join(folder,wallet.replace(':','_')+'.json');
+    function save(result) {
+        const record={version:1,master_digest:fixture.activation.master_digest,evidence,replay:result};
+        write(file,{...record,digest:digest(record)});
+    }
+    try {
+        const result=await replay(evidence);
+        save(result);
+        assert.equal((await replayArchive(folder)).verified_wallets,1);
+        const modified=structuredClone(result);
+        modified.states[0].owner=null;
+        save(modified);
+        await assert.rejects(replayArchive(folder),/intermediate replay differs/);
+    } finally {
+        fs.rmSync(folder,{recursive:true,force:true});
+    }
 });

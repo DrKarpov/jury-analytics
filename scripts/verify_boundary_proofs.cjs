@@ -35,6 +35,12 @@ function unwrap(proof) {
     return proof.refs[0];
 }
 
+function merkleRoot(encoded) {
+    const roots = readBoc(encoded);
+    assert.equal(roots.length,1,'expected one Merkle proof root');
+    return unwrap(roots[0]);
+}
+
 function stateProof(encoded, block, latestTime) {
     const proof = readBoc(encoded);
     assert.equal(proof.length, 2, 'expected block and state proofs');
@@ -82,7 +88,11 @@ function checkShardDescriptor(master, shard, depth) {
     assert.equal(master.refs.length, 4, 'master state lacks shard descriptors');
     const extra = master.refs[3].beginParse();
     assert.equal(extra.loadUint(16), 0xcc26, 'invalid masterchain state extra');
-    const workchains = Dictionary.load(Dictionary.Keys.Int(32),Dictionary.Values.Cell(),extra);
+    checkShardHashes(extra,shard,depth);
+}
+
+function checkShardHashes(slice, shard, depth) {
+    const workchains = Dictionary.load(Dictionary.Keys.Int(32),Dictionary.Values.Cell(),slice);
     let node = workchains.get(shard.workchain);
     assert(node, 'workchain is absent from the master proof');
     const id = BigInt('0x'+shard.shard);
@@ -100,6 +110,17 @@ function checkShardDescriptor(master, shard, depth) {
     leaf.skip(32+64+64);
     assert.equal(leaf.loadBuffer(32).toString('hex'), shard.root_hash, 'shard root is not in the master state');
     assert.equal(leaf.loadBuffer(32).toString('hex'), shard.file_hash, 'shard file hash is not in the master state');
+}
+
+function masterBlockExtra(block) {
+    const extra = block.refs[3].beginParse();
+    assert.equal(extra.loadUint(32),0x4a33f6fd,'invalid block extra tag');
+    extra.skip(512); // Random seed and creator.
+    for (let i=0; i<3; i++) extra.loadRef();
+    assert(extra.loadBit(),'block lacks masterchain extra');
+    const master = extra.loadRef().beginParse();
+    assert.equal(master.loadUint(16),0xcca5,'invalid masterchain block extra');
+    return master;
 }
 
 function verifyAccountProof(raw, boundary, account, tip) {
@@ -175,7 +196,7 @@ async function evidenceIO() {
             fs.rmSync(temp,{force:true});
         }
     }
-    return {digest,checked,write};
+    return {digest,checked,write,read};
 }
 
 async function verifyDirectory(folder) {
@@ -240,5 +261,5 @@ if (require.main === module) {
 }
 module.exports = {
     verifyAccountProof, verifyDirectory, MASTER_ACCOUNT,
-    blockId, readBoc, unwrap, checkBlockRoot, checkStateUpdate, evidenceIO,
+    blockId, readBoc, unwrap, merkleRoot, checkBlockRoot, checkStateUpdate, checkShardHashes, masterBlockExtra, evidenceIO,
 };
