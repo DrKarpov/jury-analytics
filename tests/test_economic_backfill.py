@@ -2,6 +2,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from economic_backfill import capture, plan_record
@@ -12,6 +13,18 @@ A, B, CONTRACT = 'a' * 64, 'b' * 64, 'c' * 64
 
 
 class EconomicBackfillTests(unittest.TestCase):
+    def test_replay_without_acquisition_has_stable_report(self):
+        from economic_raw import run
+        def offline(*_):
+            self.fail('archive replay requested the provider')
+        with tempfile.TemporaryDirectory() as d:
+            with patch('economic_raw.time.monotonic', side_effect=[1.0, 2.0]):
+                first = run(Path(d), [], None, {}, fetch=offline, limit=0)
+            with patch('economic_raw.time.monotonic', side_effect=[3.0, 5.0]):
+                second = run(Path(d), [], None, {}, fetch=offline, limit=0)
+        self.assertEqual(first, second)
+        self.assertEqual(first['acquisition']['elapsed_seconds'], 0)
+
     def test_interruption_keeps_raw_evidence_and_retries_next_trace(self):
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)

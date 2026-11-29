@@ -14,7 +14,7 @@ from wallet_history import key
 
 def acquire(folder, receipts, known, master_digest, center=request, alternate=tonapi_request,
             *, limit=3, seconds=15):
-    require(1 <= limit <= 8 and 0 < seconds <= 40, 'invalid master wallet prefix budget')
+    require(0 <= limit <= 8 and 0 < seconds <= 40, 'invalid master wallet prefix budget')
     by_digest = {proof['digest']: proof for proof in receipts}
     require(len(by_digest) == len(receipts), 'duplicate master wallet receipt proof')
     options = defaultdict(list)

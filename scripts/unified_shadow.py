@@ -81,8 +81,10 @@ def verified_cursors(*sources):
     return result
 
 
-def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_limit=6):
+def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_limit=6,replay_only=False):
     require(1<=limit<=20 and 1<=seconds<=120,'invalid unified peer budget')
+    if replay_only:
+        limit = raw_limit = 0
     g=store/'genesis'/'v1';master=read(g/'master.json');md=master['digest'];messages=validate_master(master)
     roots=set();historical_receipts={}
     historical_emissions={k:v for k,v in messages.items() if not v['master_aborted']}
@@ -115,7 +117,8 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
     # replay; only those ending after anchor can use the existing post-anchor
     # cursor without skipping pre-anchor rows. Never shift an old base head.
     bases={w:s for w,s in prefixes.items() if identity(s)[0] is not None}
-    holder_bases,holder_summary=holder_discovery(store,folder,md,target,set(states)|set(bases),center,alternate)
+    holder_bases,holder_summary=holder_discovery(store,folder,md,target,set(states)|set(bases),center,alternate,
+                                                 limit=0 if replay_only else 3)
     # Separate cursor namespace preserves the immutable base digest if a
     # holder candidate later also acquires a counterpart-pinned prefix.
     holder_live={w:s for w,s in holder_bases.items() if s['tip']['time']>ANCHOR}
@@ -151,7 +154,8 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
     require(receipt_count==master_status['verified_recipient_deliveries'],'master receipt status mismatch')
 
     master_bases, master_wallet_summary = acquire_master_wallets(
-        folder, master_wallet_receipts, eligible | set(bases) | set(holder_bases), md, center, alternate)
+        folder, master_wallet_receipts, eligible | set(bases) | set(holder_bases), md, center, alternate,
+        limit=0 if replay_only else 3)
     master_wallet_dir = folder/'master-wallet-accounts'
     master_wallet_cursors = load(master_wallet_dir, master_bases, set(master_bases), md)
 
@@ -253,7 +257,7 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
     require(len(plan['tasks'])==len(journal['unresolved']),'ledger repair census mismatch')
     repair_record=signed({'version':1,'anchor':ANCHOR,'master_digest':md,'target_timestamp':target,
                           'ledger_digest':ledger_record['digest'],**plan})
-    execution=capture_execution(folder,obs,plan,md,target,limit=8,seconds=24)
+    execution=capture_execution(folder,obs,plan,md,target,limit=0 if replay_only else 8,seconds=24)
     execution_record=signed({**execution,'ledger_digest':ledger_record['digest'],'repair_digest':repair_record['digest']})
     publish(execution_record,folder/'execution-status.json')
     print('EXECUTION EVIDENCE',json.dumps(execution_record,sort_keys=True),flush=True)
@@ -312,5 +316,6 @@ if __name__=='__main__':
     p.add_argument('--seconds',type=int,default=40)
     p.add_argument('--raw-limit',type=int,choices=range(21),default=6,
                    help='maximum economic trace requests, or zero to replay only that stage')
+    p.add_argument('--replay-only',action='store_true',help='Validate archived inputs without provider requests')
     a=p.parse_args()
-    run(a.store,limit=a.limit,seconds=a.seconds,raw_limit=a.raw_limit)
+    run(a.store,limit=a.limit,seconds=a.seconds,raw_limit=a.raw_limit,replay_only=a.replay_only)

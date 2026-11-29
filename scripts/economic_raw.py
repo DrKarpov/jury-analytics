@@ -176,7 +176,7 @@ def run(store, records, history, observed, fetch=tonapi_request, limit=6, second
             pending.pop(trace, None)
         else:
             pending[trace] = {'at': int(time.time()), 'reason': result.get('reason', verdict(result))}
-    acquisition_elapsed = time.monotonic() - started
+    acquisition_elapsed = time.monotonic() - started if limit else 0
     restored = replay(folder, traces)
     evidence(active == restored and outcomes == {t: interpret(t, r['raw']) for t, r in restored.items()},
              'contradictory', 'raw evidence cold replay differs')

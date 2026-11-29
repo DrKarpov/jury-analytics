@@ -45,7 +45,7 @@ def replay(record,known,md):
     return result
 
 def capture(folder,obs,plan,md,target,center=request,alternate=tonapi_request,limit=8,seconds=24):
-    require(1<=limit<=20 and 0<seconds<=60,'invalid execution budget')
+    require(0<=limit<=20 and 0<seconds<=60,'invalid execution budget')
     dest=folder/'execution-observations';dest.mkdir(parents=True,exist_ok=True)
     saved={}
     for path in sorted(dest.glob('*.json')):

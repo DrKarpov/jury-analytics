@@ -2,7 +2,7 @@ import sys,unittest,tempfile,subprocess
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from live_pipeline import validate_status,classify,execute,STAGES
+from live_pipeline import validate_status,classify,execute,replay_saved,STAGES
 from genesis_checkpoint import signed
 from indexer import publish
 MD='master'
@@ -17,6 +17,19 @@ class PipelineTests(unittest.TestCase):
     def test_backlog_is_not_silently_successful_or_a_crash(self):
         self.assertEqual(classify('master',{'target_reached':False,'pending_receipts':3},('pending_receipts',)),{'pending_receipts':3,'target_reached':False})
         self.assertEqual(classify('accounts',{'pending_failure_accounts':0},('pending_failure_accounts',)),{})
+
+    def test_archive_replay_rejects_stale_upstream_before_starting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'genesis'/'v1').mkdir(parents=True)
+            (root/'continuation'/'v1').mkdir(parents=True)
+            master=signed({'test':True})
+            publish(master,root/'genesis'/'v1'/'master.json')
+            publish({'cutoff':12},root/'update-status.json')
+            publish(signed({'master_digest':master['digest'],'target_timestamp':11}),root/'continuation'/'v1'/'status.json')
+            with self.assertRaisesRegex(ValueError,'stage target is stale'):
+                replay_saved(root,root/'report.json',lambda *_a,**_k:self.fail('started from a stale checkpoint'))
+            self.assertFalse((root/'report.json').exists())
     def test_failure_stops_dependents_and_keeps_artifact(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);store=root/'store';(store/'genesis'/'v1').mkdir(parents=True);(store/'continuation'/'v1').mkdir(parents=True)
