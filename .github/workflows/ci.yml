@@ -23,6 +23,7 @@ jobs:
           npm ci --prefix tools/ton-proof --ignore-scripts --no-audit --no-fund
           node tests/boundary_proofs.test.cjs
           node tests/masterchain_finality.test.cjs
+          node tests/signed_block_transactions.test.cjs
           node tests/intermediate_state.test.cjs
           node tests/shard_batch.test.cjs
           node tests/shard_predecessor.test.cjs

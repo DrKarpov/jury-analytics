@@ -7,7 +7,7 @@ const path = require('node:path');
 const { blockId, merkleRoot, checkBlockRoot, checkStateUpdate, masterBlockExtra, evidenceIO } =
     require('./verify_boundary_proofs.cjs');
 const localRequire = createRequire(path.join(__dirname,'../tools/ton-proof/package.json'));
-const { Dictionary, crc32c, loadShardIdent } = localRequire('@ton/core');
+const { Cell, Dictionary, crc32c, loadShardIdent } = localRequire('@ton/core');
 
 const MASTER_SHARD = '8000000000000000';
 const EMPTY_BLOCK = {workchain:0, shard:'0'.repeat(16), seqno:0,
@@ -31,7 +31,11 @@ function masterId(block) {
 }
 
 function blockHeader(encoded, block) {
-    const root = merkleRoot(encoded);
+    return masterHeader(merkleRoot(encoded),block);
+}
+
+function masterHeader(root, block) {
+    masterId(block);
     checkBlockRoot(root,block);
     const header = root.refs[0].beginParse();
     assert.equal(header.loadUint(32),0x9bc7a987,'invalid block info tag');
@@ -170,6 +174,30 @@ function base64(value, size) {
     return bytes;
 }
 
+function tonlibBlockId(raw) {
+    assert(raw?.['@type'] === 'ton.blockIdExt' && typeof raw.shard === 'string' &&
+        /^-?\d{1,19}$/.test(raw.shard),'invalid Tonlib block reference');
+    const signedShard = BigInt(raw.shard);
+    assert.equal(BigInt.asIntN(64,signedShard),signedShard,'invalid Tonlib shard value');
+    const block = {workchain:raw.workchain,shard:BigInt.asUintN(64,signedShard).toString(16).padStart(16,'0'),
+        seqno:raw.seqno,root_hash:base64(raw.root_hash,32).toString('hex'),
+        file_hash:base64(raw.file_hash,32).toString('hex')};
+    blockId(block);
+    return block;
+}
+
+function readTonlibBlock(data) {
+    assert.equal(data?.['@type'],'blocks.blockData','invalid Tonlib block data');
+    const block = tonlibBlockId(data.id);
+    const bytes = base64(data.data);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'),block.file_hash,'block file hash differs');
+    const cells = Cell.fromBoc(bytes);
+    assert.equal(cells.length,1,'expected one full block root');
+    const [root] = cells;
+    checkBlockRoot(root,block);
+    return {block,root};
+}
+
 function signingPayload(block, metadata) {
     assert(metadata,'missing signature metadata');
     const { id } = metadata;
@@ -252,6 +280,21 @@ function checkSignatures(link, source, target, metadata) {
     assert(3n*signedWeight > 2n*totalWeight,'insufficient signed validator weight');
     return {block_seqno:link.to.seqno,catchain_seqno,validator_set_hash,signature_scheme:scheme,signatures:seen.size,
         signed_weight:String(signedWeight),total_weight:String(totalWeight)};
+}
+
+function verifySignedMasterBoc(checkpoint, checkpointRoot, raw, metadata) {
+    const source = masterHeader(checkpointRoot,checkpoint);
+    const {block,root} = readTonlibBlock(raw);
+    const header = masterHeader(root,block);
+    assert(block.seqno > checkpoint.seqno && header.time >= source.time,'invalid signed block order');
+    assert(Array.isArray(metadata?.signatures),'missing Tonlib signatures');
+    const signatures = metadata.signatures.map(entry => ({
+        node_id_short:base64(entry.node_id_short,32).toString('hex'),
+        signature:base64(entry.signature,64).toString('hex'),
+    }));
+    const link = {from:checkpoint,to:block,signatures:{catchain_seqno:header.catchain,
+        validator_set_hash:header.validatorHash,signatures}};
+    return {block,header,quorum:checkSignatures(link,source,header,metadata)};
 }
 
 function oldBlockLeaf(cell, seqno) {
@@ -405,4 +448,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { verifyBlockProof, verifyArchive };
+module.exports = { verifyBlockProof, verifyArchive, masterHeader, tonlibBlockId, readTonlibBlock, verifySignedMasterBoc };

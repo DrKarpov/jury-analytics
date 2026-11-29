@@ -102,3 +102,27 @@ class CounterpartTests(unittest.TestCase):
                     'edge':{**record['edge'],'amount_raw':str(int(record['edge']['amount_raw'])+1)}})
         with self.assertRaisesRegex(ValueError,'frontier message identity mismatch'):
             validate(bad,None,record['master_digest'])
+
+    def test_block_facts_require_the_same_transaction_and_delivery_as_the_indexer(self):
+        import gzip,json
+        from counterpart_discovery import origin_row
+        from signed_block_counterparts import records
+        fixture=Path(__file__).parent/'fixtures'/'frontier-prefix-evidence.json.gz'
+        saved=json.loads(gzip.decompress(fixture.read_bytes()))['counterpart']
+        edge=saved['edge']; other=saved['counterpart']; tx=other['tx']; target=saved['target']
+        raw=saved['raw']['center']['transactions'][0]
+        verified={**other,'wallet':edge['peer'],'lt':str(other['lt']),'previous_lt':str(other['previous_lt'])}
+        group={'master':{'seqno':raw['mc_block_seqno']},'block':raw['block_ref'],'transactions':[verified]}
+        proof={'digest':'proof','groups':[group],'verified_transactions':1}
+        task={'original_tx':edge['transaction'],'counterpart_tx':tx,'counterpart_wallet':edge['peer'],
+              'counterpart_lt':verified['lt'],'side':edge['side'],'message':edge['message'],'amount_raw':edge['amount_raw']}
+        plan={'digest':'source','target_timestamp':target,'counterparts':[task]}
+        locations={'source_digest':'source','transactions':{tx:raw}}
+        known={edge['transaction']:(edge['wallet'],origin_row(edge,saved['origin_raw']))}
+        result,=records(proof,plan,locations,known,target).values()
+        self.assertEqual(result['counterpart'],other)
+        with self.assertRaisesRegex(ValueError,'frontier message identity mismatch'):
+            records(proof,{**plan,'counterparts':[{**task,'amount_raw':'1'}]},locations,known,target)
+        verified['state_before']='0'*64
+        with self.assertRaisesRegex(ValueError,'indexer row differs from signed counterpart'):
+            records(proof,plan,locations,known,target)

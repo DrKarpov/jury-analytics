@@ -24,6 +24,7 @@ from genesis_checkpoint import ANCHOR,checked,signed,validate_master,validate_re
 from indexer import digest,integer,publish
 from provider import request,tonapi_request
 from recovery import read
+from signed_block_counterparts import replay as replay_signed_blocks
 from wallet_history import graph,key,load_wallets,successful,valid_internal
 
 def add_peers(obs,bases,cursors):
@@ -126,8 +127,9 @@ def verified_cursors(*sources):
     return result
 
 
-def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_limit=6,replay_only=False):
+def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_limit=6,replay_only=False,signed_blocks=None):
     require(1<=limit<=20 and 1<=seconds<=120,'invalid unified peer budget')
+    require(signed_blocks is None or replay_only,'signed blocks require archive-only replay')
     if replay_only:
         limit = raw_limit = 0
     g=store/'genesis'/'v1';master=read(g/'master.json');md=master['digest'];messages=validate_master(master)
@@ -276,12 +278,23 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
     # isolated recipient rows into a complete account prefix.
     all_roots=roots|master_roots
     from_prefixes=obs.project(all_roots)
-    counterpart_extensions=extend_counterparts(obs,eligible | set(included) | set(holder_included) | set(master_included),
-                                                proofs.values(),target)
+    verified_wallets=eligible | set(included) | set(holder_included) | set(master_included)
+    counterpart_extensions=extend_counterparts(obs,verified_wallets,proofs.values(),target)
     after=obs.project(all_roots) if counterpart_extensions['appended_rows'] else from_prefixes
+    counterpart_extensions['matched_deliveries_added']=after['matched_deliveries']-from_prefixes['matched_deliveries']
+    if signed_blocks:
+        anchor_directory, block_archive = signed_blocks
+        evidence_digest, block_records = replay_signed_blocks(anchor_directory,block_archive,obs.rows,target)
+        proofs.update(block_records)
+        signed_extensions = extend_counterparts(obs,verified_wallets,proofs.values(),target)
+        advanced = obs.project(all_roots) if signed_extensions['appended_rows'] else after
+        assert_preserved(after,advanced)
+        counterpart_extensions['signed_block_evidence'] = {
+            **signed_extensions,'digest':evidence_digest,'proved_counterparts':len(block_records),
+            'matched_deliveries_added':advanced['matched_deliveries']-after['matched_deliveries']}
+        after = advanced
     assert_preserved(before,after)
     assert_preserved(from_prefixes,after)
-    counterpart_extensions['matched_deliveries_added']=after['matched_deliveries']-from_prefixes['matched_deliveries']
     journal=build_journal(obs,all_roots,all_emissions,all_receipts,target)
     holder_linked=[w for w in holder_included if w in journal['wallet_net_raw']]
     holder_record=signed({**holder_summary,'included_prefixes':len(holder_included),
@@ -369,5 +382,6 @@ if __name__=='__main__':
     p.add_argument('--raw-limit',type=int,choices=range(21),default=6,
                    help='maximum economic trace requests, or zero to replay only that stage')
     p.add_argument('--replay-only',action='store_true',help='Validate archived inputs without provider requests')
+    p.add_argument('--signed-blocks',type=Path,nargs=2,metavar=('FINALITY_DIRECTORY','BLOCK_ARCHIVE'))
     a=p.parse_args()
-    run(a.store,limit=a.limit,seconds=a.seconds,raw_limit=a.raw_limit,replay_only=a.replay_only)
+    run(a.store,limit=a.limit,seconds=a.seconds,raw_limit=a.raw_limit,replay_only=a.replay_only,signed_blocks=a.signed_blocks)

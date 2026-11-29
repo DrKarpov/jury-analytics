@@ -84,7 +84,7 @@ def validate_unified_dependencies(folder,status,target,md):
     require(economic['raw_direct_transfer']['cold_replay_equal'],'raw economic adapter replay mismatch')
 
 
-def replay_saved(store,report,runner=subprocess.run):
+def replay_saved(store,report,runner=subprocess.run,*,signed_blocks=None):
     target=integer(read(store/'update-status.json')['cutoff'])
     master=checked(read(store/'genesis'/'v1'/'master.json'))
     md=master['digest']
@@ -93,7 +93,10 @@ def replay_saved(store,report,runner=subprocess.run):
     for name,_,_,_,status_path,_,_ in STAGES[:-1]:
         completed[name]=validate_status(name,read(folder/status_path),target,md,completed)
     name,script,_,timeout,status_path,_,_=STAGES[-1]
-    runner([sys.executable,'-u',str(HERE/script),'--store',str(store),'--replay-only'],check=True,timeout=timeout)
+    command=[sys.executable,'-u',str(HERE/script),'--store',str(store),'--replay-only']
+    if signed_blocks:
+        command.extend(['--signed-blocks',*map(str,signed_blocks)])
+    runner(command,check=True,timeout=timeout)
     status=validate_status(name,read(folder/status_path),target,md,completed)
     validate_unified_dependencies(folder,status,target,md)
     result=signed({'version':1,'mode':'replay_only','target_timestamp':target,'master_digest':md,
@@ -178,6 +181,9 @@ if __name__=='__main__':
     p.add_argument('--store',type=Path,required=True)
     p.add_argument('--report',type=Path,required=True)
     p.add_argument('--replay-only',action='store_true',help='Replay unified projection from saved upstream checkpoints on a disposable checkout')
+    p.add_argument('--signed-blocks',type=Path,nargs=2,metavar=('FINALITY_DIRECTORY','BLOCK_ARCHIVE'))
     a=p.parse_args()
-    if a.replay_only:replay_saved(a.store,a.report)
+    if a.signed_blocks and not a.replay_only:
+        p.error('--signed-blocks requires --replay-only')
+    if a.replay_only:replay_saved(a.store,a.report,signed_blocks=a.signed_blocks)
     else:execute(a.store,a.report)

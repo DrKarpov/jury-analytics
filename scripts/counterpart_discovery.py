@@ -25,22 +25,24 @@ def edge_message(row,side,mid,wallet):
             'unsuccessful or invalid endpoint')
     return m
 
-def counterpart(edge,known,raw,target):
+def match_endpoints(edge,known,other,target):
     mid=edge['message'];side=edge['side'];wallet=edge['wallet'];peer=edge['peer']
     require(known['tx']==edge['transaction'] and known['lt']==integer(edge['lt'])
             and known['time']==edge['time'] and ANCHOR<known['time']<=target,'known endpoint identity mismatch')
     m=edge_message(known,side,mid,wallet)
     require(m['source' if side=='incoming' else 'destination']==peer and m['amount_raw']==edge['amount_raw'],
             'frontier message identity mismatch')
-    rows=raw['center']['transactions']
-    require(len(rows)==1,'counterpart not unique')
-    other=compare(rows[0],raw['alternate'],peer)
     opposite='outgoing' if side=='incoming' else 'incoming'
     n=edge_message(other,opposite,mid,peer)
     require(m==n,'counterpart message mismatch')
     require(0<other['time']<=target,'counterpart outside observation target')
     require(other['lt']<known['lt'] if side=='incoming' else known['lt']<other['lt'],'counterpart LT order mismatch')
     return other
+
+def counterpart(edge,known,raw,target):
+    rows=raw['center']['transactions']
+    require(len(rows)==1,'counterpart not unique')
+    return match_endpoints(edge,known,compare(rows[0],raw['alternate'],edge['peer']),target)
 
 def fetch(edge,center,alternate):
     mid=edge['message'];encoded=base64.b64encode(bytes.fromhex(mid)).decode('ascii')

@@ -246,3 +246,21 @@ node scripts/replay_wallet_intermediate.cjs "$activation_archive" > activation-r
 python3 scripts/reconcile_wallet_owners.py --store /path/to/data --boundary "$folder" \
   --activations "$activation_archive" --replay-summary activation-replay.json
 ```
+
+### Доказательства встречных транзакций из подписанных блоков
+
+Укажите сохранённый архив финальности с `block.json` и `finality.json`, план встречных транзакций и отдельный каталог для BOC. Сборщик получает блоки, подписи и Merkle-пути через Toncenter v2. При повторном запуске он использует сохранённые ключевые блоки, транзакции и завершённые группы. Параметр `--transactions` принимает уже полученные партии Toncenter v3 с маршрутами хешей.
+
+```sh
+npm ci --prefix tools/ton-proof --ignore-scripts --no-audit --no-fund
+anchor=/workspace/jury-boundary-proof/108169309
+archive=/workspace/scratch/jury-toncenter-master-proof
+python3 scripts/capture_signed_block_transactions.py \
+  --plan research/wallet-agent-counterparts-1795940900.json \
+  --anchor "$anchor" --archive "$archive" --seconds 180
+node scripts/verify_signed_block_transactions.cjs "$anchor" "$archive"
+python3 scripts/live_pipeline.py --store "$isolated_data_checkout" \
+  --report "$archive/ledger-replay.json" --replay-only --signed-blocks "$anchor" "$archive"
+```
+
+`collection-status.json` считает скачанные блоки. `verified-inclusion.json` считает доказанные транзакции и сохраняет извлечённые из BOC хеши состояний и сообщения. Повтор журнала заново проверяет подписи, Merkle-пути и совпадение точных сообщений. Запись присоединяется при совпадении хеша предшественника, LT и хеша состояния с концом проверенной цепочки кошелька. Запуск `--signed-blocks` доступен в режиме архивного повтора на совпадающем cutoff. План из примера относится к `data 979662b` и cutoff 1795940900.
