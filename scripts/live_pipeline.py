@@ -5,6 +5,7 @@ remain explicit. This is orchestration, not a new classifier or ledger.
 """
 import argparse,json,os,subprocess,sys,time
 from pathlib import Path
+from capture_signed_block_predecessors import capture as capture_predecessors
 from genesis_checkpoint import checked,signed
 from indexer import integer,publish
 from recovery import read
@@ -124,8 +125,11 @@ def classify(name,status,failures):
         reasons['counterpart_prefix_conflicts'] = counterpart_conflicts
     return reasons
 
-def execute(store,report,runner=subprocess.run):
+def execute(store,report,runner=subprocess.run,*,signed_blocks=None):
     store=store.resolve();report=report.resolve();report.parent.mkdir(parents=True,exist_ok=True)
+    if signed_blocks:
+        anchor,archive=(directory.resolve() for directory in signed_blocks)
+        archive_path=str(archive.relative_to(store))
     target=integer(read(store/'update-status.json')['cutoff'])
     master=checked(read(store/'genesis'/'v1'/'master.json'));md=master['digest']
     source=git(HERE.parent,'rev-parse','HEAD');base=git(store,'rev-parse','HEAD')
@@ -149,13 +153,29 @@ def execute(store,report,runner=subprocess.run):
         item={'stage':name,'data_before':before,'outcome':'running'}
         entries.append(item);report_now()
         try:
-            runner([sys.executable,'-u',str(HERE/script),'--store',str(store),*args],check=True,timeout=timeout)
+            command=[sys.executable,'-u',str(HERE/script),'--store',str(store),*args]
+            checkpoint_paths=['continuation/v1/'+path for path in paths]
+            acquisition=None
+            if name=='unified' and signed_blocks:
+                command.extend(['--signed-blocks',str(anchor),str(archive)])
+                acquisition=capture_predecessors(archive,35,master_digest=md,cutoff=target)
+                if acquisition:
+                    runner(['bash',str(HERE/'checkpoint.sh'),str(store),'Checkpoint signed wallet predecessor evidence',
+                            archive_path],check=True,timeout=35)
+                    item['predecessor_capture_digest']=acquisition['digest']
+                checkpoint_paths.append(archive_path)
+            runner(command,check=True,timeout=timeout)
             status=validate_status(name,read(folder/status_path),target,md,completed)
             if name=='unified':
                 validate_unified_dependencies(folder,status,target,md)
             reasons=classify(name,status,failures)
+            if acquisition:
+                pending={key:acquisition[key] for key in ('remaining_pages','remaining_indexed_transactions','errors')
+                         if acquisition.get(key)}
+                if pending:
+                    reasons['predecessor_capture']=pending
             runner(['bash',str(HERE/'checkpoint.sh'),str(store),'Checkpoint shadow pipeline: '+name,
-                    *['continuation/v1/'+x for x in paths]],check=True,timeout=35)
+                    *checkpoint_paths],check=True,timeout=35)
             item.update(outcome='checkpointed_degraded' if reasons else 'checkpointed',
                         data_after=git(store,'rev-parse','HEAD'),status_digest=status['digest'],degraded_reasons=reasons)
             completed[name]=status
@@ -183,7 +203,5 @@ if __name__=='__main__':
     p.add_argument('--replay-only',action='store_true',help='Replay unified projection from saved upstream checkpoints on a disposable checkout')
     p.add_argument('--signed-blocks',type=Path,nargs=2,metavar=('FINALITY_DIRECTORY','BLOCK_ARCHIVE'))
     a=p.parse_args()
-    if a.signed_blocks and not a.replay_only:
-        p.error('--signed-blocks requires --replay-only')
     if a.replay_only:replay_saved(a.store,a.report,signed_blocks=a.signed_blocks)
-    else:execute(a.store,a.report)
+    else:execute(a.store,a.report,signed_blocks=a.signed_blocks)

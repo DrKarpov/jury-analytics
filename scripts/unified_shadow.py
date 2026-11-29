@@ -24,7 +24,7 @@ from genesis_checkpoint import ANCHOR,checked,signed,validate_master,validate_re
 from indexer import digest,integer,publish
 from provider import request,tonapi_request
 from recovery import read
-from signed_block_counterparts import replay as replay_signed_blocks
+from signed_block_counterparts import bridges as signed_predecessor_bridges, pending_pages, replay as replay_signed_blocks
 from wallet_history import graph,key,load_wallets,successful,valid_internal
 
 def add_peers(obs,bases,cursors):
@@ -129,7 +129,6 @@ def verified_cursors(*sources):
 
 def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_limit=6,replay_only=False,signed_blocks=None):
     require(1<=limit<=20 and 1<=seconds<=120,'invalid unified peer budget')
-    require(signed_blocks is None or replay_only,'signed blocks require archive-only replay')
     if replay_only:
         limit = raw_limit = 0
     g=store/'genesis'/'v1';master=read(g/'master.json');md=master['digest'];messages=validate_master(master)
@@ -284,7 +283,7 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
     counterpart_extensions['matched_deliveries_added']=after['matched_deliveries']-from_prefixes['matched_deliveries']
     if signed_blocks:
         anchor_directory, block_archive = signed_blocks
-        evidence_digest, block_records = replay_signed_blocks(anchor_directory,block_archive,obs.rows,target)
+        evidence_digest, block_records, pages, indexed = replay_signed_blocks(anchor_directory,block_archive,obs.rows,target)
         proofs.update(block_records)
         signed_extensions = extend_counterparts(obs,verified_wallets,proofs.values(),target)
         advanced = obs.project(all_roots) if signed_extensions['appended_rows'] else after
@@ -293,6 +292,19 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
             **signed_extensions,'digest':evidence_digest,'proved_counterparts':len(block_records),
             'matched_deliveries_added':advanced['matched_deliveries']-after['matched_deliveries']}
         after = advanced
+        locations = block_archive/'predecessor-locations.json'
+        supplemental = checked(read(locations))['transactions'] if locations.exists() else {}
+        bridged, missing = signed_predecessor_bridges(pages,{**supplemental,**indexed},obs.rows,verified_wallets,target)
+        extensions = extend_counterparts(obs,verified_wallets,[*proofs.values(),*bridged],target)
+        advanced = obs.project(all_roots) if extensions['appended_rows'] else after
+        assert_preserved(after,advanced)
+        counterpart_extensions['signed_predecessor_evidence'] = {
+            **extensions,'pages':len(pages),'missing_indexed_transactions':len(missing),
+            'matched_deliveries_added':advanced['matched_deliveries']-after['matched_deliveries']}
+        after = advanced
+        requested = pending_pages(block_records,pages,obs.rows,verified_wallets)
+        publish(signed({'version':1,'master_digest':md,'target_timestamp':target,'include_digest':evidence_digest,
+                        'pages':requested,'metadata':missing}),block_archive/'predecessor-work.json')
     assert_preserved(before,after)
     assert_preserved(from_prefixes,after)
     journal=build_journal(obs,all_roots,all_emissions,all_receipts,target)

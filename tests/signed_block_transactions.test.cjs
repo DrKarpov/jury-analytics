@@ -5,7 +5,10 @@ const { test } = require('node:test');
 const { gunzipSync } = require('node:zlib');
 const { merkleRoot } = require('../scripts/verify_boundary_proofs.cjs');
 const finality = require('../scripts/verify_boundary_finality.cjs');
-const { verifyShard } = require('../scripts/verify_signed_block_transactions.cjs');
+const { verifyShard, verifyTransactionPage } = require('../scripts/verify_signed_block_transactions.cjs');
+const { createRequire } = require('node:module');
+const { Cell } = createRequire(path.join(__dirname,'../tools/ton-proof/package.json'))('@ton/core');
+const { shardAccounts, walletTransactions } = require('../scripts/verify_wallet_inclusion.cjs');
 
 function readFixture(name) {
     return JSON.parse(gunzipSync(fs.readFileSync(path.join(__dirname,'fixtures',name))), (_,value,context) =>
@@ -61,4 +64,18 @@ test('the shard proof binds the requested wallet, LT and transaction hash to the
         time,before,after,aborted,in:rows[0].in,out:rows[0].out,alternate_success:rows[0].alternate_success});
     assert.throws(() => verifyShard(master,block,proof,[{...target,tx:'0'.repeat(64)}]), /transaction hash differs/);
     assert.throws(() => verifyShard({...master,seqno:master.seqno+1},block,proof,[target]), /proof start differs/);
+});
+
+test('a predecessor page must descend from the authenticated hash, LT and state', () => {
+    const input = readFixture('full-shard-batch.json.gz');
+    const [wallet, [first, second]] = Object.entries(input.catalog.wallets)[0];
+    const account = walletTransactions(shardAccounts(Cell.fromBase64(input.boc)),wallet,0);
+    const bocs = [second,first].map(row=>account.get(BigInt(row.lt)).toBoc().toString('base64'));
+    const tip = {tx:second.tx,lt:String(second.lt),state_after:second.state_after};
+    assert.equal(typeof verifyTransactionPage,'function','signed predecessor page verification is unavailable');
+    const result = verifyTransactionPage(wallet,tip,bocs);
+    assert.deepEqual(result.transactions.map(tx=>tx.tx),[second.tx,first.tx]);
+    assert.equal(result.next.lt,'0');
+    assert.throws(()=>verifyTransactionPage(wallet,tip,[...bocs].reverse()),/transaction hash differs/);
+    assert.throws(()=>verifyTransactionPage(wallet,{...tip,state_after:'0'.repeat(64)},bocs),/state differs/);
 });

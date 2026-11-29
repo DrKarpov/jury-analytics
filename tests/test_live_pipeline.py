@@ -7,6 +7,25 @@ from genesis_checkpoint import signed
 from indexer import publish
 MD='master'
 class PipelineTests(unittest.TestCase):
+    def test_acquired_pages_are_checkpointed_before_unified_replay_can_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=Path(tmp)/'store';(store/'genesis'/'v1').mkdir(parents=True)
+            archive=store/'continuation'/'v1'/'signed-blocks'/'archive'; archive.mkdir(parents=True)
+            publish({'cutoff':12},store/'update-status.json')
+            publish(signed({'test':True}),store/'genesis'/'v1'/'master.json')
+            acquired=signed({'errors':[{'type':'TimeoutError'}]})
+            calls=[]
+            def runner(args,**_kwargs):
+                calls.append(args)
+                if args[0]!='bash':
+                    raise subprocess.CalledProcessError(1,args)
+            with patch('live_pipeline.git',return_value='head'),patch('live_pipeline.STAGES',STAGES[-1:]), \
+                    patch('live_pipeline.capture_predecessors',return_value=acquired):
+                with self.assertRaisesRegex(RuntimeError,'shadow stage failed.*unified'):
+                    execute(store,Path(tmp)/'report.json',runner,signed_blocks=(archive.parent/'anchor',archive))
+            self.assertEqual(calls[0][-1],'continuation/v1/signed-blocks/archive')
+            self.assertIn('Checkpoint signed wallet predecessor evidence',calls[0])
+            self.assertIn('--signed-blocks',calls[1])
     def test_reject_stale_and_wrong_dependency(self):
         base={'master_digest':MD,'target_timestamp':12,'frontier_digest':'a'}
         with self.assertRaisesRegex(ValueError,'target is stale'):

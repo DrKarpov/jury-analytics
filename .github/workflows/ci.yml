@@ -40,6 +40,22 @@ jobs:
           ref: data
           path: history
           persist-credentials: false
+      - name: Verify saved signed wallet pages
+        if: github.event_name == 'pull_request' && hashFiles('history/continuation/v1/signed-blocks/anchor/finality.json') != ''
+        run: |
+          cutoff=$(jq -r .cutoff history/update-status.json)
+          if jq -es --argjson target "$cutoff" 'all(.[]; .target_timestamp == $target)' \
+              history/continuation/v1/{status.json,counterpart-status.json,master/status.json} >/dev/null; then
+            replay="$RUNNER_TEMP/signed-wallet-replay"
+            cp -a --reflink=auto history "$replay"
+            evidence="$replay/continuation/v1/signed-blocks"
+            python3 scripts/live_pipeline.py --store "$replay" --report "$RUNNER_TEMP/signed-wallet-ledger.json" \
+              --replay-only --signed-blocks "$evidence/anchor" "$evidence/archive"
+          else
+            evidence=history/continuation/v1/signed-blocks
+            node scripts/verify_signed_block_transactions.cjs "$evidence/anchor" "$evidence/archive" --replay-json > "$RUNNER_TEMP/signed-wallet-proof.json"
+            jq '{signed_transactions:.inclusion.verified_transactions, pages:(.pages|length), page_rows:([.pages[].transactions|length]|add // 0)}' "$RUNNER_TEMP/signed-wallet-proof.json"
+          fi
       - name: Validate beta candidate against saved history
         if: github.event_name == 'pull_request'
         run: |
