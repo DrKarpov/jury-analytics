@@ -24,6 +24,7 @@ jobs:
           node tests/boundary_proofs.test.cjs
           node tests/masterchain_finality.test.cjs
           node tests/intermediate_state.test.cjs
+          node tests/shard_batch.test.cjs
           node tests/check_boundary_getter.cjs tests/fixtures/common-boundary-sample.json.gz
       - run: node tests/analytics.test.mjs && node tests/wallets.test.mjs && node tests/integrity.test.mjs && node tests/cost-basis.test.mjs && for f in docs/*.mjs; do node --check "$f"; done
 

@@ -27,21 +27,30 @@ def lookup_header(fetch, workchain, shard, seqno):
     return result
 
 
-def initial_account(wallet, first, previous_master, center, alternate):
-    if first['before'] == 'nonexist' and first['previous_tx'] is None and first['previous_lt'] == 0:
-        return None
+def previous_master_block(previous_master, center, alternate):
     primary, secondary = paired(
         lambda: center('blocks', {'workchain':-1, 'shard':MASTER_SHARD, 'seqno':previous_master, 'limit':2}),
         lambda: lookup_header(alternate,-1,MASTER_SHARD,previous_master),
     )
     block = block_boundary(primary, secondary)
     require(block['seqno'] == previous_master, 'unexpected predecessor master block')
+    return block
+
+
+def read_prestate(wallet, first, block, alternate):
     reply = alternate('liteserver/get_account_state/'+wallet, {'target_block':block_parameter(block)})
     require(block_id(reply['id']) == block_id(block), 'prestate returned from different master block')
     raw = bytes.fromhex(reply['state'])
     cells, root = boc(raw, allow_library_references=True)
     require(cells[root]['hash'].hex() == first['state_before'], 'previous master block does not contain exact prestate')
     return base64.b64encode(raw).decode('ascii')
+
+
+def initial_account(wallet, first, previous_master, center, alternate):
+    if first['before'] == 'nonexist' and first['previous_tx'] is None and first['previous_lt'] == 0:
+        return None
+    block = previous_master_block(previous_master,center,alternate)
+    return read_prestate(wallet,first,block,alternate)
 
 
 def config_at(fetch, seqno):
