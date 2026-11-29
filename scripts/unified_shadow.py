@@ -1,7 +1,7 @@
 """Unified shadow projection of replayed discovery sources and peer cursors.
 
 Only complete, identity-supported peer prefixes enter this projection.
-Isolated counterparts remain discovery evidence. No public ledger or balances.
+Counterparts can extend an existing exact prefix. Other isolated rows remain discovery evidence.
 """
 import argparse,json,time
 from collections import Counter
@@ -35,6 +35,51 @@ def add_peers(obs,bases,cursors):
         obs.ingest((w,x) for x in rows)
         included.append(w)
     return included,conflicts
+
+
+def extend_counterparts(obs,wallets,proofs,target):
+    """Append independently compared rows only at an existing account-chain tip."""
+    heads={}
+    for wallet,row in obs.rows.values():
+        if wallet in wallets and (wallet not in heads or row['lt']>heads[wallet]['lt']):
+            heads[wallet]=row
+    candidates={}
+    conflicts={}
+    for proof in sorted(proofs,key=lambda value:value['digest']):
+        wallet=proof['edge']['peer']
+        row=proof['counterpart']
+        tx=row['tx']
+        if wallet not in heads or tx in obs.rows or not ANCHOR<row['time']<=target:
+            continue
+        if tx in candidates:
+            other_wallet,other_row,_=candidates[tx]
+            if wallet!=other_wallet or row!=other_row:
+                conflicts[wallet]=conflicts[other_wallet]='conflicting compared transaction'
+            continue
+        candidates[tx]=(wallet,row,proof['digest'])
+    successors={}
+    for wallet,row,evidence in candidates.values():
+        previous=(wallet,row['previous_lt'],row['previous_tx'],row['state_before'])
+        successors.setdefault(previous,[]).append((row,evidence))
+    appended=[]
+    for wallet,head in sorted(heads.items()):
+        while wallet not in conflicts:
+            following=successors.get((wallet,head['lt'],head['tx'],head['state_after']),[])
+            if not following:
+                break
+            if len(following)!=1:
+                conflicts[wallet]='competing transactions at an observed prefix tip'
+                break
+            row,evidence=following[0]
+            if row['lt']<=head['lt'] or row['time']<head['time']:
+                conflicts[wallet]='counterpart does not advance its prefix'
+                break
+            obs.ingest(((wallet,row),))
+            appended.append({'wallet':wallet,'tx':row['tx'],'counterpart_digest':evidence})
+            head=row
+    return {'appended_rows':len(appended),'wallets_extended':len({row['wallet'] for row in appended}),
+            'appended_digest':digest(appended),'conflicts':conflicts}
+
 
 def assert_preserved(before,after):
     old={x['id']:x for x in before['events']};new={x['id']:x for x in after['events']}
@@ -230,7 +275,13 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
     # Exact master receipts establish discovery roots, not permission to insert
     # isolated recipient rows into a complete account prefix.
     all_roots=roots|master_roots
-    after=obs.project(all_roots);assert_preserved(before,after)
+    from_prefixes=obs.project(all_roots)
+    counterpart_extensions=extend_counterparts(obs,eligible | set(included) | set(holder_included) | set(master_included),
+                                                proofs.values(),target)
+    after=obs.project(all_roots) if counterpart_extensions['appended_rows'] else from_prefixes
+    assert_preserved(before,after)
+    assert_preserved(from_prefixes,after)
+    counterpart_extensions['matched_deliveries_added']=after['matched_deliveries']-from_prefixes['matched_deliveries']
     journal=build_journal(obs,all_roots,all_emissions,all_receipts,target)
     holder_linked=[w for w in holder_included if w in journal['wallet_net_raw']]
     holder_record=signed({**holder_summary,'included_prefixes':len(holder_included),
@@ -284,8 +335,9 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
     summary={'version':1,'anchor':ANCHOR,'master_digest':md,'target_timestamp':target,
              'historical_and_regular_matched_deliveries':before['matched_deliveries'],
              'unified_matched_deliveries':after['matched_deliveries'],
-             'additional_peer_or_root_deliveries':after['matched_deliveries']-before['matched_deliveries'],
+             'additional_peer_or_root_deliveries':from_prefixes['matched_deliveries']-before['matched_deliveries'],
              'unique_normalized_rows':len(obs.rows),'linked_accounts':after['linked_accounts'],
+             'counterpart_prefix_extensions':counterpart_extensions,
              'identity_supported_peer_prefixes':len(bases),'included_peer_prefixes':len(included),
              'peer_projection_conflicts':conflicts,'peer_prefixes_before_anchor_not_refreshed':len(bases)-len(live),
              'peer_cursors':len(restored),'peer_cursors_at_target':sum(c['tip_reached'] and c['target']==target for c in restored.values()),
@@ -304,7 +356,7 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
              'unified_frontier_peers':len({e['peer'] for e in edges}),
              'frontier_digest':peer_record['digest'],'projection_digest':digest(after),'ledger_digest':ledger_record['digest'],'ledger_repair_digest':repair_record['digest'],'execution_digest':execution_record['digest'],'balance_diagnostic_digest':balance['digest'],'holder_discovery_digest':holder_record['digest'],'economic_digest':economic['digest'],
              'cold_replay_equal':True,'stop_reason':stop,
-             'scope':'unified shadow replay of compared account prefixes and master discovery roots; no isolated counterpart rows, common block completeness, historical owner continuity, balance or trade proof'}
+             'scope':'unified shadow replay of compared account prefixes, exact counterpart extensions and master discovery roots; no common block completeness, historical owner continuity, balance or trade proof'}
     publish(signed({**summary,'included_wallets':included,'master_roots_without_rows_addresses':sorted(new_root_without_rows)}),folder/'unified-status.json')
     print('UNIFIED SHADOW',json.dumps(summary,sort_keys=True),flush=True)
     return summary

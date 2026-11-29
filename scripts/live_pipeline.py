@@ -116,6 +116,9 @@ def classify(name,status,failures):
     master_conflicts = status.get('master_wallet_prefixes', {}).get('projection_conflicts')
     if name == 'unified' and master_conflicts:
         reasons['master_wallet_projection_conflicts'] = master_conflicts
+    counterpart_conflicts = status.get('counterpart_prefix_extensions', {}).get('conflicts')
+    if name == 'unified' and counterpart_conflicts:
+        reasons['counterpart_prefix_conflicts'] = counterpart_conflicts
     return reasons
 
 def execute(store,report,runner=subprocess.run):

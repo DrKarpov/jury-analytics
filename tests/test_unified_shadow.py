@@ -2,7 +2,7 @@ import sys,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from canonical_movements import Observations
-from unified_shadow import add_peers,assert_preserved,frontier
+from unified_shadow import add_peers,assert_preserved,extend_counterparts,frontier
 from genesis_checkpoint import ANCHOR
 A='0:'+'a'*64
 B='0:'+'b'*64
@@ -10,6 +10,29 @@ M={'hash':'11'*32,'source':A,'destination':B,'amount_raw':'10','bounced':False,'
 S={'tx':'22'*32,'lt':10,'time':ANCHOR+1,'aborted':False,'alternate_success':True,'in':None,'out':[M]}
 R={'tx':'33'*32,'lt':11,'time':ANCHOR+2,'aborted':False,'alternate_success':True,'in':M,'out':[]}
 class UnifiedTests(unittest.TestCase):
+    def test_saved_counterparts_extend_a_verified_chain_in_predecessor_order(self):
+        observations=Observations();observations.ingest([(A,S),(B,{**S,'tx':'44'*32,'out':[], 'state_after':'a'})])
+        first={**R,'previous_lt':10,'previous_tx':'44'*32,'state_before':'a','state_after':'b'}
+        second={**first,'tx':'55'*32,'lt':12,'previous_lt':11,'previous_tx':R['tx'],
+                'state_before':'b','state_after':'c','in':None}
+        gap={**second,'tx':'66'*32,'lt':13,'previous_lt':12,'previous_tx':second['tx'],'state_before':'wrong'}
+        inputs=[{'digest':str(i),'edge':{'peer':B},'counterpart':row} for i,row in enumerate((gap,second,first,first))]
+        result=extend_counterparts(observations,{B},inputs,ANCHOR+2)
+        self.assertEqual((result['appended_rows'],result['wallets_extended'],result['conflicts']),(2,1,{}))
+        self.assertNotIn(gap['tx'],observations.rows)
+        self.assertEqual(observations.project({A})['matched_deliveries'],1)
+
+    def test_saved_counterparts_never_select_between_competing_successors(self):
+        observations=Observations();observations.ingest([(B,{**S,'state_after':'a'})])
+        first={**R,'previous_lt':10,'previous_tx':S['tx'],'state_before':'a','state_after':'b'}
+        second={**first,'lt':12,'tx':'55'*32}
+        inputs=[{'digest':str(i),'edge':{'peer':B},'counterpart':row} for i,row in enumerate((first,second))]
+        self.assertEqual(extend_counterparts(observations,set(),inputs,ANCHOR+2)['appended_rows'],0)
+        result=extend_counterparts(observations,{B},inputs,ANCHOR+2)
+        self.assertEqual(result['appended_rows'],0)
+        self.assertIn(B,result['conflicts'])
+        self.assertEqual(set(observations.rows),{S['tx']})
+
     def test_peer_prefix_closes_frontier_and_duplicates_do_not_double_count(self):
         o=Observations();o.ingest([(A,S)])
         before=o.project({A})
