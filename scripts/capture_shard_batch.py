@@ -28,6 +28,10 @@ def catalog_for(store, master_seqno, context_digest):
     for wallet,row in observations.rows.values():
         if row['mc_seqno'] == master_seqno:
             wallets.setdefault(wallet,[]).append(row)
+    return interval_catalog(master_digest,master_seqno,context_digest,wallets)
+
+
+def interval_catalog(master_digest, master_seqno, context_digest, wallets):
     return signed({'version':1, 'master_digest':master_digest, 'master_seqno':master_seqno,
                    'context_digest':context_digest,
                    'wallets':{wallet:sorted(rows,key=lambda row:row['lt']) for wallet,rows in wallets.items()
@@ -41,13 +45,16 @@ def node(mode, *paths, payload=None):
     return json.loads(result.stdout)
 
 
-def capture(args):
+def capture(args, *, catalog=None, deadline=None):
     context = checked(read(args.context))
     master = checked(read(args.master_archive/'block.json'))['boundary']['seqno']
     prior = master-1
     archive = args.archive
     catalog_file = archive/'catalog.json'
-    catalog = catalog_for(args.store,master,context['digest'])
+    if catalog is None:
+        catalog = catalog_for(args.store,master,context['digest'])
+    require(catalog['master_seqno'] == master and catalog['context_digest'] == context['digest'],
+            'batch catalog does not match the requested block context')
     if catalog_file.exists():
         require(checked(read(catalog_file)) == catalog, 'saved batch catalog differs from source history')
     else:
@@ -70,7 +77,8 @@ def capture(args):
             record['shard_wallets'] = shard_prestates
         publish(signed(record),state_file)
 
-    deadline = time.monotonic()+args.seconds
+    if deadline is None:
+        deadline = time.monotonic()+args.seconds
     center = partial(request,deadline=deadline)
     alternate = partial(tonapi_request,deadline=deadline)
     block = None
@@ -118,6 +126,13 @@ def capture(args):
     return report
 
 
+def locked_capture(args, **options):
+    args.archive.mkdir(parents=True,exist_ok=True)
+    with (args.archive/'.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return capture(args,**options)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ('store','boc','context','master-archive','shard-proof','archive'):
@@ -127,8 +142,5 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if not 0 <= args.limit <= 64 or args.seconds <= 0:
         parser.error('limit must be 0–64 and seconds must be positive')
-    args.archive.mkdir(parents=True,exist_ok=True)
-    with (args.archive/'.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        result = capture(args)
+    result = locked_capture(args)
     print(json.dumps({key:result[key] for key in ('master_seqno','shard_seqno','recovered','unresolved','outside_block','digest')}))
