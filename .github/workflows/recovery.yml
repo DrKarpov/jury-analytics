@@ -8,10 +8,25 @@ on:
       - 'scripts/counterpart_discovery.py'
       - 'scripts/peer_prefix.py'
       - 'scripts/master_continuation.py'
+      - 'scripts/master_wallet_prefix.py'
+      - 'tests/test_master_wallet_prefix.py'
+      - 'tests/fixtures/frontier-prefix-evidence.json.gz'
       - 'scripts/unified_shadow.py'
       - 'scripts/delivery_journal.py'
       - 'scripts/economic_bridge.py'
       - 'scripts/direct_transfer_adapter.py'
+      - 'scripts/economic_raw.py'
+      - 'scripts/economic_backfill.py'
+      - 'scripts/economic_trace_store.py'
+      - 'scripts/dex_history.py'
+      - 'scripts/dex_settlement.py'
+      - 'scripts/ton_cell.py'
+      - 'tests/test_economic_backfill.py'
+      - 'tests/test_dex_settlement.py'
+      - 'tests/fixtures/toncenter-dex-transactions.json.gz'
+      - 'scripts/raw_trace.py'
+      - 'scripts/wallet_stateinit.py'
+      - 'tests/fixtures/tonapi-economic-traces.json.gz'
       - 'tests/test_direct_transfer_adapter.py'
       - 'tests/test_economic_bridge.py'
       - 'scripts/balance_diagnostic.py'
@@ -24,6 +39,10 @@ on:
       - 'tests/test_execution_evidence.py'
       - 'tests/test_delivery_journal.py'
       - 'scripts/live_pipeline.py'
+      - 'scripts/capture_signed_block_predecessors.py'
+      - 'scripts/signed_block_counterparts.py'
+      - 'scripts/verify_signed_block_transactions.cjs'
+      - 'tests/test_signed_block_predecessors.py'
       - 'tests/test_live_pipeline.py'
       - 'tests/test_unified_shadow.py'
       - 'tests/test_master_continuation.py'
@@ -57,6 +76,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        if: hashFiles('store/continuation/v1/signed-blocks/anchor/finality.json') != ''
+        with:
+          node-version: '22'
       - name: Check for saved seed
         id: seed
         run: |
@@ -105,15 +128,25 @@ jobs:
           python3 -m unittest discover -s source/tests -p test_counterpart_discovery.py -v
           python3 -m unittest discover -s source/tests -p test_peer_prefix.py -v
           python3 -m unittest discover -s source/tests -p test_unified_shadow.py -v
+          python3 -m unittest discover -s source/tests -p test_master_wallet_prefix.py -v
           python3 -m unittest discover -s source/tests -p test_delivery_journal.py -v
           python3 -m unittest discover -s source/tests -p test_economic_bridge.py -v
           python3 -m unittest discover -s source/tests -p test_direct_transfer_adapter.py -v
+          python3 -m unittest discover -s source/tests -p test_dex_settlement.py -v
+          python3 -m unittest discover -s source/tests -p test_economic_backfill.py -v
           python3 -m unittest discover -s source/tests -p test_execution_evidence.py -v
           python3 -m unittest discover -s source/tests -p test_balance_diagnostic.py -v
           python3 -m unittest discover -s source/tests -p test_holder_discovery.py -v
           python3 -m unittest discover -s source/tests -p test_holder_state.py -v
           python3 -m unittest discover -s source/tests -p test_live_pipeline.py -v
-          python3 -u source/scripts/live_pipeline.py --store store --report pipeline-report/status.json
+          python3 -m unittest discover -s source/tests -p test_signed_block_predecessors.py -v
+          evidence=store/continuation/v1/signed-blocks
+          signed_args=()
+          if test -d "$evidence"; then
+            npm ci --prefix source/tools/ton-proof --ignore-scripts --no-audit --no-fund
+            signed_args=(--signed-blocks "$evidence/anchor" "$evidence/archive")
+          fi
+          python3 -u source/scripts/live_pipeline.py --store store --report pipeline-report/status.json "${signed_args[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

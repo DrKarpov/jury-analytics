@@ -55,7 +55,7 @@ def load_prefixes(folder,proofs,md):
     return result
 
 def run(store,folder,md,target,known,center=request,alternate=tonapi_request,limit=3,seconds=20):
-    require(1<=limit<=10 and 0<seconds<=60,'invalid holder discovery budget')
+    require(0<=limit<=10 and 0<seconds<=60,'invalid holder discovery budget')
     proofs=load_candidates(folder,md);prefixes=load_prefixes(folder,proofs,md)
     initial=len(proofs);initial_pages=sum(s['pages'] for s in prefixes.values())
     latest=store/'holders'/'latest.json';status=store/'holders'/'status.json'

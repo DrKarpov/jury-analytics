@@ -5,6 +5,8 @@ from http.client import IncompleteRead
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 BASE='https://toncenter.com/api/v3'
+LEGACY_BASE='https://toncenter.com/api/v2'
+BUDGET_EXHAUSTED='provider request budget exhausted'
 MASTER='Ef-_fgHqEczCswLpnBEoIvgyruJUvn_QDt5QRjecY8w3lr2i'
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -37,7 +39,7 @@ def fetch_json(url, headers, attempts, timeout, deadline):
     for attempt in range(attempts):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError('provider request budget exhausted')
+            raise TimeoutError(BUDGET_EXHAUSTED)
         try:
             with urllib.request.urlopen(req, timeout=min(timeout, remaining)) as response:
                 payload = json.load(response)
@@ -67,11 +69,23 @@ def paired(primary, alternate):
 
 
 def request(endpoint, params, *, deadline=None):
+    return toncenter_request(BASE, endpoint, params, deadline)
+
+
+def toncenter_request(base, endpoint, params, deadline):
     headers = {'Accept': 'application/json', 'User-Agent': 'JURY-Analytics/1.0'}
     if os.environ.get('TONCENTER_API_KEY'):
         headers['X-API-Key'] = os.environ['TONCENTER_API_KEY']
-    url = BASE + '/' + endpoint + '?' + urllib.parse.urlencode(params, doseq=True)
+    url = base + '/' + endpoint + '?' + urllib.parse.urlencode(params, doseq=True)
     return fetch_json(url, headers, attempts=5, timeout=35, deadline=deadline)
+
+
+def masterchain_signatures(seqno, *, deadline=None):
+    response = toncenter_request(LEGACY_BASE, 'getMasterchainBlockSignatures',
+                                 {'seqno':seqno}, deadline)
+    if response.get('ok') is not True or not isinstance(response.get('result'), dict):
+        raise ValueError('Toncenter did not return masterchain signatures')
+    return response['result']
 
 
 def normalized(row):
@@ -91,3 +105,30 @@ def tonapi_request(endpoint, params, *, deadline=None):
         headers['Authorization'] = 'Bearer ' + os.environ['TONAPI_API_KEY']
     url = 'https://tonapi.io/v2/' + endpoint + '?' + urllib.parse.urlencode(params, doseq=True)
     return fetch_json(url, headers, attempts=3, timeout=25, deadline=deadline)
+
+
+def index_transaction_batch(raw, requested):
+    """Index a partial response by exact canonical hash, rejecting foreign rows."""
+    from indexer import hash_id
+
+    result = {}
+    requested = set(requested)
+    for tx in raw['transactions']:
+        identity = hash_id(tx['hash'])
+        if identity not in requested or identity in result:
+            raise ValueError('unrequested or repeated transaction in hash batch')
+        result[identity] = tx
+    return result
+
+
+def request_transaction_batch(fetch, ids):
+    if not 1 <= len(ids) <= 64 or len(set(ids)) != len(ids):
+        raise ValueError('invalid transaction hash batch size or duplicates')
+    return fetch('transactions', {
+        'hash': [base64.b64encode(bytes.fromhex(h)).decode('ascii') for h in ids],
+        'limit': len(ids),
+    })
+
+
+def transactions_by_hash(fetch, ids):
+    return index_transaction_batch(request_transaction_batch(fetch, ids), ids)

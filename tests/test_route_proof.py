@@ -3,8 +3,10 @@ Wallet Agent fixture omits decoded bodies/hashes; test augmentation is explicit,
 not a claim of independently observed message payloads.
 """
 import copy,unittest
+from collections import defaultdict
+from types import SimpleNamespace
 from test_indexer import H
-from arbitrage import evidence_records,verify
+from arbitrage import evidence_records,overlay,verify
 from provider import address
 
 def fixture(routed=False):
@@ -38,6 +40,26 @@ def fixture(routed=False):
     return r,a,b,sale
 
 class RouteProof(unittest.TestCase):
+    def test_an_existing_buy_is_preserved_when_a_cycle_replays_the_same_leg(self):
+        r,a,b,s=fixture(True)
+        trace=r['trace']
+        buy,_=verify(r,[a,b],[s])
+        repaired={**buy,'id':H('verified repair'),'venue':'dedust','quote_raw':'7100000000'}
+        h=SimpleNamespace(traces={trace:[a,b]},events=defaultdict(list,{trace:[repaired,s]}),unresolved={})
+        result=overlay(h,records=[r])
+        self.assertEqual(h.events[trace],[repaired,s])
+        self.assertEqual(result['verified_cycles'],[])
+        self.assertEqual([entry['trace'] for entry in result['already_classified_buy_legs']],[trace])
+
+    def test_previously_classified_buy_does_not_bypass_raw_cycle_validation(self):
+        r,a,b,s=fixture(True)
+        trace=r['trace']
+        buy,_=verify(r,[a,b],[s])
+        h=SimpleNamespace(traces={trace:[a,b]},events={trace:[buy,s]},unresolved={})
+        r['transactions'].pop()
+        with self.assertRaisesRegex(ValueError,'incomplete message graph'):
+            overlay(h,records=[r])
+
     def test_direct(self):
         r,a,b,s=fixture()
         buy,c=verify(r,[a,b],[s]);self.assertEqual(c['native_net_raw'],'36279491');self.assertEqual(buy['quote_status'],'unresolved')

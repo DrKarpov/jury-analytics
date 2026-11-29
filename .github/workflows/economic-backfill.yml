@@ -1,0 +1,40 @@
+name: Capture economic trace and historical contract batches
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: jury-persistent-data
+  cancel-in-progress: false
+jobs:
+  capture:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: store
+          ref: data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify restart and contract batch handling
+        run: python3 -m unittest discover -s source/tests -p 'test_economic_backfill.py' -v
+      - name: Acquire and checkpoint bounded slices
+        env:
+          TONCENTER_API_KEY: ${{ secrets.TONCENTER_API_KEY }}
+          TONAPI_API_KEY: ${{ secrets.TONAPI_API_KEY }}
+        run: |
+          folder=continuation/v1/economic-raw/v2
+          for slice in 1 2 3; do
+            python3 -u source/scripts/economic_backfill.py --store store --limit 30 --seconds 48
+            bash source/scripts/checkpoint.sh store 'Checkpoint economic evidence acquisition' "$folder"
+            if python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r["stop_reason"] not in (None, "budget") or r["unprocessed_traces"] == 0 else 1)' "store/$folder/backfill-status.json"; then
+              break
+            fi
+          done

@@ -86,7 +86,7 @@ jobs:
           TONCENTER_API_KEY: ${{ secrets.TONCENTER_API_KEY }}
           TONAPI_API_KEY: ${{ secrets.TONAPI_API_KEY }}
         run: |
-          python3 -u source/scripts/wallet_deployment.py --store store --out /tmp/linked-deployments.json --limit 30 --seconds 80 --persist
+          python3 -u source/scripts/wallet_deployment.py --store store --out /tmp/linked-deployments.json --limit 60 --seconds 125 --persist
           bash source/scripts/checkpoint.sh store 'Checkpoint historical wallet deployment observations' genesis/v1/wallet-deployment
       - name: Refresh primary discovery after historical backfill
         timeout-minutes: 6

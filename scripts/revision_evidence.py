@@ -9,7 +9,7 @@ def state(h,t):
             'events':sorted(h.events.get(t,[]),key=lambda e:e['id']),
             'unresolved':h.unresolved.get(t)}
 
-def lineage(store,seed,corrected):
+def lineage(store,seed,corrected,applied_cycles):
     h=History(seed);heads=[{'digest':h.head,'cutoff':h.cutoff}];edges=defaultdict(list)
     def record(t,before,after,kind,source):
         a,b=digest(before),digest(after)
@@ -25,9 +25,8 @@ def lineage(store,seed,corrected):
         r=read(path)
         if r['digest']!=digest({k:v for k,v in r.items() if k!='digest'}):raise ValueError('repair checksum mismatch')
         proofs[r['trace']].append(r['digest'])
-    from arbitrage import evidence_records
-    for r in evidence_records(store):
-        proofs[r['trace']].append(digest(r))
+    for cycle in applied_cycles:
+        proofs[cycle['trace']].append(cycle['proof_digest'])
     for t in sorted(h.traces):
         a,b=state(h,t),state(corrected,t)
         if a!=b:
