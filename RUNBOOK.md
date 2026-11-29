@@ -209,6 +209,18 @@ python3 scripts/capture_shard_history.py --store /workspace/jury-analytics-curre
 
 В `status.json` счётчики относятся только к входной очереди. `newly_verified` считает добавленные результаты порции, `remaining` — строки без подтверждённого хеша кода, `missing_routes` — строки без shard-маршрута. Ошибки остаются видимы в `errors` и в контрольных точках блоков. Сетевой бюджет ограничивает запросы, после него завершается проверка полученного материала. При повторном сбое курсор даёт ход следующим интервалам. Для независимой проверки конкретного архива используйте `capture_shard_batch.py --limit 0` с BOC, контекстом и финальностью из его каталога.
 
+Для массовой проверки этой очереди запускайте `capture_wallet_code.py`. Он импортирует уже закрытые shard-доказательства при первом запуске и подтверждает остальные состояния страницами до 100 транзакций кошелька. Один подписанный общий блок и Merkle-доказательство аккаунта закрепляют его последнюю транзакцию. Каждая сырая транзакция по хешу, LT и хешам состояния закрепляет предыдущую.
+
+```sh
+python3 scripts/capture_wallet_code.py --store /workspace/jury-analytics-current \
+  --boundary /workspace/jury-boundary-proof/108169309 \
+  --queue /workspace/jury-intermediate-proof/pending-master-intervals-after-top10.json \
+  --shards /workspace/jury-intermediate-proof/queued-history \
+  --archive /workspace/jury-intermediate-proof/account-code --pages 40 --seconds 180
+```
+
+Кандидат BOC собирается из проверенного формата кошелька, баланса JURY из журнала, предложенного TonAPI остатка TON и пересчитанной статистики хранения. Состояние принимается при точном совпадении с `state_update_new` из подтверждённой транзакции. `report-*.json` сохраняют несовпадения для точечного TVM replay через shard-архив. Повтор с теми же путями продолжает от последнего сохранённого хеша и LT. [Сериализация аккаунта в TON](https://github.com/ton-blockchain/ton/blob/master/crypto/block/transaction.cpp) · [Словарь статистики хранения](https://github.com/ton-blockchain/ton/blob/master/crypto/block/account-storage-stat.cpp)
+
 Для каталога с архивом подтверждённых активаций `replay_wallet_intermediate.cjs` заново проверяет все BOC и сверяет результаты с сохранёнными. Сводка связывает проверенные файлы по digest. Сравнение владельцев при активации и на общей границе принимает именно этот результат повтора.
 
 ```sh
