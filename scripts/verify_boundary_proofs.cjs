@@ -139,21 +139,37 @@ function verifyAccountProof(raw, boundary, account, tip) {
         checkShardDescriptor(master.stateCell,raw.shardblk,shard.depth);
     }
 
+    return verifyStateAccount(raw.state,shard.stateCell,address,tip);
+}
+
+function verifyStateAccount(rawState, stateCell, address, tip) {
     const accounts = Dictionary.load(Dictionary.Keys.BigUint(256),{
         parse: slice => {
             loadDepthBalanceInfo(slice);
             return { state:slice.loadRef(), tx:slice.loadUintBig(256), lt:slice.loadUintBig(64) };
         }
-    },shard.stateCell.refs[1].beginParse());
+    },stateCell.refs[1].beginParse());
     const entry = accounts.get(BigInt('0x'+address));
     assert(entry, 'account is absent from the proved dictionary path');
-    const state = readBoc(raw.state);
+    const state = readBoc(rawState);
     assert.equal(state.length, 1, 'account response must contain one state root');
     assert.equal(hash(entry.state),hash(state[0]), 'account BOC is not in the proved dictionary');
     assert.equal(hash(entry.state),tip.state_after, 'proved account state differs from chain replay');
     assert.equal(entry.tx.toString(16).padStart(64,'0'),tip.tx, 'proved last transaction differs from chain replay');
     assert.equal(entry.lt,BigInt(tip.lt), 'proved last LT differs from chain replay');
     return hash(entry.state);
+}
+
+function verifyShardPrestate(raw, predecessor, wallet, first, latestTime) {
+    assert(ACCOUNT.test(wallet), 'invalid account identity');
+    const [wc,address] = wallet.split(':');
+    assert(Number(wc) !== -1 && Number(wc) === predecessor.workchain,'wrong prestate workchain');
+    assert.deepEqual(blockId(raw.id),blockId(predecessor),'prestate response names a different block');
+    assert.deepEqual(blockId(raw.shardblk),blockId(predecessor),'prestate shard differs');
+    const shard = stateProof(raw.proof,predecessor,latestTime);
+    verifyStateAccount(raw.state,shard.stateCell,address,
+        {state_after:first.state_before,tx:first.previous_tx,lt:first.previous_lt});
+    return Buffer.from(raw.state,'hex').toString('base64');
 }
 
 function read(file) {
@@ -261,5 +277,6 @@ if (require.main === module) {
 }
 module.exports = {
     verifyAccountProof, verifyDirectory, MASTER_ACCOUNT,
-    blockId, readBoc, unwrap, merkleRoot, checkBlockRoot, checkStateUpdate, checkShardHashes, masterBlockExtra, evidenceIO,
+    blockId, readBoc, unwrap, merkleRoot, checkBlockRoot, checkStateUpdate, checkShardHashes, masterBlockExtra,
+    verifyShardPrestate, evidenceIO,
 };

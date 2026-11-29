@@ -1,4 +1,4 @@
-/* Authenticate replayed transactions through a direct masterchain shard link. */
+/* Authenticate replayed transactions through masterchain and shard block links. */
 const assert = require('node:assert/strict');
 const { createRequire } = require('node:module');
 const path = require('node:path');
@@ -7,26 +7,63 @@ const { blockId, checkBlockRoot, checkShardHashes, merkleRoot, masterBlockExtra,
 const { verifyArchive } = require('./verify_boundary_finality.cjs');
 const { replay } = require('./replay_wallet_intermediate.cjs');
 const localRequire = createRequire(path.join(__dirname,'../tools/ton-proof/package.json'));
-const { Address, Dictionary } = localRequire('@ton/core');
+const { Address, Dictionary, loadShardIdent } = localRequire('@ton/core');
 
 function skipCurrency(slice) {
     slice.loadCoins();
     if (slice.loadBit()) slice.loadRef();
 }
 
-function verifyDirectShardLink(shard, master, shardProof) {
+function shardPredecessor(root, block) {
+    checkBlockRoot(root,block);
+    const info = root.refs[0].beginParse();
+    assert.equal(info.loadUint(32),0x9bc7a987,'invalid block info tag');
+    info.skip(32); // Version.
+    const flags = info.loadUint(8);
+    assert(flags & 0x80,'predecessor source is not a shard block');
+    if (flags & 0x50) return null; // Split or merge has different predecessor topology.
+    assert(info.loadUint(8) <= 1,'unsupported block info flags');
+    assert.equal(info.loadUint(32),block.seqno,'predecessor source sequence differs');
+    info.skip(32); // Vertical sequence number.
+    const ident = loadShardIdent(info);
+    assert(ident.shardPrefixBits <= 60,'unsupported shard prefix');
+    const tag = ident.shardPrefix | (1n << BigInt(63-ident.shardPrefixBits));
+    assert.equal(tag.toString(16).padStart(16,'0'),block.shard,'predecessor source shard differs');
+    assert.equal(ident.workchainId,block.workchain,'predecessor source workchain differs');
+    assert.equal(info.remainingRefs,2+(flags & 1),'invalid shard block info references');
+    info.loadRef(); // Master reference.
+    const prev = info.loadRef().beginParse();
+    prev.skip(64); // End LT.
+    const result = {workchain:block.workchain,shard:block.shard,seqno:prev.loadUint(32),
+        root_hash:prev.loadBuffer(32).toString('hex'),file_hash:prev.loadBuffer(32).toString('hex')};
+    prev.endParse();
+    blockId(result);
+    assert.equal(result.seqno,block.seqno-1,'shard predecessor sequence is not adjacent');
+    return result;
+}
+
+function verifyShardLink(shard, master, shardProof) {
     assert(master.workchain === -1 && master.shard === '8000000000000000','invalid masterchain block');
     assert.deepEqual(blockId(shardProof.masterchain_id),blockId(master),'shard proof master block differs');
-    assert(Array.isArray(shardProof.links) && shardProof.links.length === 1,'expected a direct shard descriptor link');
+    assert(Array.isArray(shardProof.links) && shardProof.links.length > 0,'missing shard descriptor link');
+    assert.deepEqual(blockId(shardProof.links.at(-1).id),blockId(shard),'target shard block differs');
     const link = shardProof.links[0];
-    assert.deepEqual(blockId(link.id),blockId(shard),'shard descriptor link differs');
+    blockId(link.id);
+    assert.equal(link.id.workchain,shard.workchain,'shard descriptor workchain differs');
     const masterRoot = merkleRoot(link.proof);
     checkBlockRoot(masterRoot,master);
     const extra = masterBlockExtra(masterRoot);
     extra.skip(1); // Key-block flag precedes ShardHashes.
-    const shardTag = BigInt('0x'+shard.shard);
+    const shardTag = BigInt('0x'+link.id.shard);
     const depth = 64-(shardTag & -shardTag).toString(2).length;
-    checkShardHashes(extra,shard,depth);
+    checkShardHashes(extra,link.id,depth);
+    let current = link.id;
+    for (const step of shardProof.links.slice(1)) {
+        const predecessor = shardPredecessor(merkleRoot(step.proof),current);
+        assert(predecessor,'shard split or merge predecessor is unsupported');
+        assert.deepEqual(blockId(step.id),blockId(predecessor),'shard predecessor identity differs');
+        current = predecessor;
+    }
 }
 
 function shardAccounts(shardRoot) {
@@ -55,7 +92,7 @@ function walletTransactions(accounts, address, workchain) {
 
 function verifyInclusion(evidence, master, shardProof, transactionProof) {
     const shard = {...evidence.block,workchain:evidence.block.workchain_id};
-    verifyDirectShardLink(shard,master,shardProof);
+    verifyShardLink(shard,master,shardProof);
     assert.deepEqual(blockId(transactionProof.id),blockId(shard),'transaction proof shard block differs');
     const shardRoot = merkleRoot(transactionProof.proof);
     checkBlockRoot(shardRoot,shard);
@@ -77,11 +114,14 @@ async function main(folder, input, shardFile, transactionFile) {
     const {checked,digest,read} = await evidenceIO();
     const finality = await verifyArchive(folder);
     const evidence = checked(input);
-    const result = verifyInclusion(evidence,finality.boundary,read(shardFile),read(transactionFile));
+    const shardProof = read(shardFile);
+    const result = verifyInclusion(evidence,finality.boundary,shardProof,read(transactionFile));
     const states = await replay(evidence);
     const payload = {version:1,...result,wallet:evidence.wallet,source_digest:evidence.digest,
         finality_status_digest:finality.digest,intermediate_replay_digest:digest(states),
-        scope:'transactions and reconstructed states authenticated from the corroborated key checkpoint through the direct shard descriptor'};
+        scope:shardProof.links.length === 1 ?
+            'transactions and reconstructed states authenticated from the corroborated key checkpoint through the direct shard descriptor' :
+            'transactions and reconstructed states authenticated from the corroborated key checkpoint through the shard predecessor chain'};
     console.log(JSON.stringify({...payload,digest:digest(payload)}));
 }
 
@@ -91,4 +131,4 @@ if (require.main === module) {
     main(...inputs).catch(error => {console.error(error);process.exitCode = 1;});
 }
 
-module.exports = { verifyInclusion, verifyDirectShardLink, shardAccounts, walletTransactions };
+module.exports = { verifyInclusion, verifyShardLink, shardPredecessor, shardAccounts, walletTransactions };

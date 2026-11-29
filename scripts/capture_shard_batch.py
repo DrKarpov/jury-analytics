@@ -7,8 +7,10 @@ import sys
 import time
 from functools import partial
 from pathlib import Path
+from urllib.error import HTTPError
 
 from balance_boundary import history
+from boundary_account_state import block_parameter
 from capture_wallet_intermediate import previous_master_block, read_prestate
 from continuation_shadow import require
 from genesis_checkpoint import checked, signed
@@ -32,8 +34,10 @@ def catalog_for(store, master_seqno, context_digest):
                               if any(row['after'] == 'active' and row['code_after'] is None for row in rows)}})
 
 
-def node(mode, *paths):
-    result = subprocess.run(['node',str(NODE),mode,*map(str,paths)], check=True, stdout=subprocess.PIPE, text=True)
+def node(mode, *paths, payload=None):
+    result = subprocess.run(['node',str(NODE),mode,*map(str,paths)], check=True, stdout=subprocess.PIPE, text=True,
+                            input=json.dumps(payload) if payload is not None else None,
+                            stderr=subprocess.PIPE if payload is not None else None)
     return json.loads(result.stdout)
 
 
@@ -51,11 +55,21 @@ def capture(args):
     plan = node('plan',args.boc,args.context,catalog_file)
     state_file = archive/'prestates.json'
     prestates = {}
+    shard_prestates = {}
     if state_file.exists():
         saved = checked(read(state_file))
         require(saved['version'] == 1 and saved['catalog_digest'] == catalog['digest'],
                 'saved batch prestates differ from catalog')
         prestates = saved['wallets']
+        shard_prestates = saved.get('shard_wallets',{})
+    predecessor = plan['predecessor']
+
+    def save_prestates():
+        record = {'version':1,'catalog_digest':catalog['digest'],'wallets':prestates}
+        if shard_prestates:
+            record['shard_wallets'] = shard_prestates
+        publish(signed(record),state_file)
+
     deadline = time.monotonic()+args.seconds
     center = partial(request,deadline=deadline)
     alternate = partial(tonapi_request,deadline=deadline)
@@ -64,12 +78,29 @@ def capture(args):
     for entry in plan['wallets']:
         first = entry['rows'][0]
         wallet = entry['wallet']
-        if wallet in prestates or (first['before'] == 'nonexist' and first['previous_tx'] is None and first['previous_lt'] == 0):
+        if (wallet in prestates or wallet in shard_prestates or
+            (first['before'] == 'nonexist' and first['previous_tx'] is None and first['previous_lt'] == 0)):
             continue
         if attempts >= args.limit or time.monotonic() >= deadline:
             break
         attempts += 1
         try:
+            if predecessor is not None:
+                try:
+                    reply = alternate('liteserver/get_account_state/'+wallet,{'target_block':block_parameter(predecessor)})
+                    node('prestate',payload={'response':reply,'predecessor':predecessor,'wallet':wallet,
+                                             'first':first,'time':context['block']['gen_utime']})
+                except HTTPError as exc:
+                    if exc.code not in (400,404,422):
+                        raise
+                    print(f'Exact shard prestate unavailable for {wallet}: HTTP {exc.code}',file=sys.stderr)
+                except subprocess.CalledProcessError as exc:
+                    detail = (exc.stderr or 'invalid account proof').splitlines()[0]
+                    print(f'Exact shard prestate rejected for {wallet}: {detail}',file=sys.stderr)
+                else:
+                    shard_prestates[wallet] = reply
+                    save_prestates()
+                    continue
             if block is None:
                 block = previous_master_block(prior,center,alternate)
             prestates[wallet] = read_prestate(wallet,first,block,alternate)
@@ -79,9 +110,9 @@ def capture(args):
         except ValueError as exc:
             print(f'Unresolved prestate for {wallet}: {exc}',file=sys.stderr)
         else:
-            publish(signed({'version':1,'catalog_digest':catalog['digest'],'wallets':prestates}),state_file)
+            save_prestates()
     if not state_file.exists():
-        publish(signed({'version':1,'catalog_digest':catalog['digest'],'wallets':prestates}),state_file)
+        save_prestates()
     report = node('replay',args.boc,args.context,catalog_file,state_file,args.master_archive,args.shard_proof)
     publish(report,archive/'report.json')
     return report
@@ -91,7 +122,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ('store','boc','context','master-archive','shard-proof','archive'):
         parser.add_argument('--'+flag, type=Path, required=True)
-    parser.add_argument('--limit',type=int,default=30,help='Maximum prestate requests. Use zero for a cold replay.')
+    parser.add_argument('--limit',type=int,default=30,help='Maximum wallets to query. Use zero for a cold replay.')
     parser.add_argument('--seconds',type=int,default=90,help='Wall-time budget for prestate acquisition.')
     args = parser.parse_args()
     if not 0 <= args.limit <= 64 or args.seconds <= 0:

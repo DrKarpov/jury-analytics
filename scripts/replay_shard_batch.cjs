@@ -4,9 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {createHash} = require('node:crypto');
 const {createRequire} = require('node:module');
-const {blockId,checkBlockRoot,evidenceIO} = require('./verify_boundary_proofs.cjs');
+const {blockId,checkBlockRoot,verifyShardPrestate,evidenceIO} = require('./verify_boundary_proofs.cjs');
 const {verifyArchive} = require('./verify_boundary_finality.cjs');
-const {verifyDirectShardLink,shardAccounts,walletTransactions} = require('./verify_wallet_inclusion.cjs');
+const {verifyShardLink,shardPredecessor,shardAccounts,walletTransactions} = require('./verify_wallet_inclusion.cjs');
 const {replay} = require('./replay_wallet_intermediate.cjs');
 const localRequire = createRequire(path.join(__dirname,'../tools/ton-proof/package.json'));
 const {Cell} = localRequire('@ton/core');
@@ -51,19 +51,20 @@ function prepare(full, context, catalog) {
         });
         wallets.push({wallet,targets:targetIds,rows:prefix.map(lt => saved.get(lt)),transactions});
     }
-    return {shard,wallets,unresolved,outsideBlock};
+    return {root:roots[0],shard,wallets,unresolved,outsideBlock};
 }
 
 function planBatch(full, context, catalog) {
-    const {wallets,unresolved,outsideBlock} = prepare(full,context,catalog);
+    const {root,shard,wallets,unresolved,outsideBlock} = prepare(full,context,catalog);
     return {wallets:wallets.map(({wallet,rows,targets}) => ({wallet,rows,targets})),
-        unresolved,outside_block:outsideBlock};
+        unresolved,outside_block:outsideBlock,predecessor:shardPredecessor(root,shard)};
 }
 
-async function replayBatch(full, context, catalog, prestates, master, proof) {
+async function replayBatch(full, context, catalog, prestates, master, proof, shardPrestates={}) {
     assert.equal(catalog.master_seqno,master.seqno,'shard batch master interval differs');
-    const {shard,wallets,unresolved,outsideBlock} = prepare(full,context,catalog);
-    verifyDirectShardLink(shard,master,proof);
+    const {root,shard,wallets,unresolved,outsideBlock} = prepare(full,context,catalog);
+    verifyShardLink(shard,master,proof);
+    const previous = Object.keys(shardPrestates).length ? shardPredecessor(root,shard) : null;
     const tvm = await Executor.create();
     const verified = [];
     const recovered = [];
@@ -71,13 +72,18 @@ async function replayBatch(full, context, catalog, prestates, master, proof) {
         const {wallet,rows,transactions,targets} = group;
         const first = rows[0];
         const empty = first.before === 'nonexist' && first.previous_tx == null && BigInt(first.previous_lt) === 0n;
-        if (!empty && !Object.hasOwn(prestates,wallet)) {
+        let initial = empty ? null : prestates[wallet];
+        if (Object.hasOwn(shardPrestates,wallet)) {
+            assert(previous && !empty && !Object.hasOwn(prestates,wallet),'ambiguous saved shard prestate');
+            initial = verifyShardPrestate(shardPrestates[wallet],previous,wallet,first,context.block.gen_utime);
+        }
+        if (initial === undefined) {
             unresolved.push({wallet,targets,reason:'missing_prestate'});
             continue;
         }
         const result = await replay({version:1,block:context.block,config:context.config,
             config_master_seqno:context.config_master_seqno,wallet,transactions,
-            initial_account_boc:empty ? null : prestates[wallet]},tvm);
+            initial_account_boc:initial},tvm);
         verified.push(result);
         for (const state of result.states) {
             if (!targets.includes(state.tx)) continue;
@@ -90,11 +96,16 @@ async function replayBatch(full, context, catalog, prestates, master, proof) {
 }
 
 async function main(args) {
+    const {checked,read,digest} = await evidenceIO();
+    if (args.length === 1 && args[0] === 'prestate') {
+        const {response,predecessor,wallet,first,time} = read('/dev/stdin');
+        console.log(JSON.stringify(verifyShardPrestate(response,predecessor,wallet,first,time)));
+        return;
+    }
     const [mode,blockFile,contextFile,catalogFile,...rest] = args;
     assert((mode === 'plan' && rest.length === 0 || mode === 'replay' && rest.length === 3) &&
         blockFile && contextFile && catalogFile,
         'usage: replay_shard_batch.cjs plan|replay BOC CONTEXT_JSON CATALOG_JSON [PRESTATES_JSON MASTER_ARCHIVE SHARD_PROOF_JSON]');
-    const {checked,read,digest} = await evidenceIO();
     const full = fs.readFileSync(blockFile);
     const context = checked(contextFile);
     const catalog = checked(catalogFile);
@@ -109,7 +120,8 @@ async function main(args) {
     assert(prestates.version === 1 && prestates.catalog_digest === catalog.digest,
         'shard batch prestates belong to a different catalog');
     const finality = await verifyArchive(masterArchive);
-    const result = await replayBatch(full,context,catalog,prestates.wallets,finality.boundary,read(proofFile));
+    const result = await replayBatch(full,context,catalog,prestates.wallets,finality.boundary,read(proofFile),
+        prestates.shard_wallets);
     const report = {...result,catalog_digest:catalog.digest,context_digest:context.digest,
         prestates_digest:prestates.digest,finality_status_digest:finality.digest};
     console.log(JSON.stringify({...report,digest:digest(report)}));
