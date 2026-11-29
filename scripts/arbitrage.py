@@ -17,17 +17,17 @@ def evidence_records(store=None):
             records[r['trace']]=r
     return list(records.values())
 
-def candidate_pairs(rows,events):
+def candidate_pairs(rows,events,*,allow_classified_buy=False):
     if len(rows)!=2 or any(r['aborted'] for r in rows):return []
     a,b=sorted(rows,key=lambda r:integer(r['lt']))
     if a['trace']!=b['trace'] or a['amount_raw']!=b['amount_raw'] or integer(a['amount_raw'])<=0 or a['destination']!=b['source'] or len({a['source'],a['destination'],b['destination']})!=3:return []
     sells=[e for e in events if e['kind']=='sell' and e['transfer_tx']==b['tx'] and e['quote_asset']=='GRAM' and e['wallet']==b['source']]
     if len(sells)!=1:return []
-    if any(e['transfer_tx']==a['tx'] for e in events):return []
+    if not allow_classified_buy and any(e['transfer_tx']==a['tx'] for e in events):return []
     return [(a,b,sells[0])]
 
-def verify(record,rows,events):
-    pairs=candidate_pairs(rows,events)
+def verify(record,rows,events,*,allow_classified_buy=False):
+    pairs=candidate_pairs(rows,events,allow_classified_buy=allow_classified_buy)
     if len(pairs)!=1:raise ValueError('cycle baseline mismatch')
     a,b,sell=pairs[0]
     if record['version']==3:
@@ -109,16 +109,22 @@ def verify(record,rows,events):
     buy={'id':digest({'trace':t,'transfer_tx':a['tx'],'rule':'observed_cycle_buy_v1'}),'trace':t,'time':stamp,'kind':'buy','wallet':w,'initiator':w,'amount_raw':a['amount_raw'],'quote_asset':'UNKNOWN','quote_raw':'0','quote_status':'unresolved','venue':'unknown','transfer_tx':a['tx']}
     return buy,{'trace':t,'wallet':w,'time':stamp,'amount_raw':a['amount_raw'],'buy_transfer':a['tx'],'sell_transfer':b['tx'],'native_received_raw':str(received),'native_sent_raw':str(sent_total),'wallet_fees_raw':str(fees),'native_net_raw':str(received-sent_total-fees),'buy_quote_status':'unresolved','proof_digest':proof,'scope':'connected wallet message cashflow; not gas-exclusive first DEX quote'}
 
-def overlay(h,store=None):
+def overlay(h,records):
     verified=[]
-    for r in evidence_records(store):
+    occupied=[]
+    for r in records:
         t=r['trace']
         if t not in h.traces:continue
-        buy,cycle=verify(r,h.traces[t],h.events.get(t,[]))
-        h.events[t]=sorted(h.events[t]+[buy],key=lambda e:e['id'])
+        events=h.events.get(t,[])
+        buy,cycle=verify(r,h.traces[t],events,allow_classified_buy=True)
+        if any(event['transfer_tx']==buy['transfer_tx'] for event in events):
+            occupied.append({'trace':t,'transfer_tx':buy['transfer_tx'],'proof_digest':cycle['proof_digest']})
+            continue
+        h.events[t]=sorted(events+[buy],key=lambda e:e['id'])
         # All token legs have now been classified, but the first quote is still unresolved.
         if buy['quote_status']=='unresolved':h.unresolved[t]={'trace':t,'time':cycle['time'],'kind':'unresolved','transfer_count':0,'reasons':['missing_exact_buy_quote']}
         else:h.unresolved.pop(t,None)
         verified.append(cycle)
     candidates=sum(bool(candidate_pairs(rows,h.events.get(t,[]))) for t,rows in h.traces.items())
-    return {'verified_cycles':verified,'additional_candidate_cycles':candidates,'scope':'only evidence-backed cycles classified; remaining candidates are not proven trades'}
+    return {'verified_cycles':verified,'already_classified_buy_legs':occupied,'additional_candidate_cycles':candidates,
+            'scope':'wallet cashflow for applied circular swaps; missing DEX quotes excluded from volume'}
