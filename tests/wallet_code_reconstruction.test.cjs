@@ -22,6 +22,8 @@ test('reconstructs exact JURY post-states from an authenticated account page', (
     const second = verifyPage(account,index,page.slice(8),first.next);
     assert.deepEqual(second.next,result.next);
     assert.deepEqual([...first.recovered,...second.recovered],expected);
+    const targeted = verifyPage(account,index,page,cursor,true);
+    assert.deepEqual(targeted,{...result,exact:expected.length});
 });
 
 test('keeps incorrect balance candidates unresolved and rejects a broken chain', () => {
@@ -34,4 +36,17 @@ test('keeps incorrect balance candidates unresolved and rejects a broken chain',
     assert.throws(() => verifyPage(account,index,page.slice(1),cursor),/breaks the authenticated account chain/);
     const first = verifyPage(account,index,page.slice(0,8),cursor);
     assert.throws(() => verifyPage(account,index,page.slice(9),first.next),/breaks the authenticated account chain/);
+});
+
+test('archival pages can reconstruct exact states using authenticated native coin flows', () => {
+    const rawPage = page.map(({raw}) => ({raw}));
+    const before = account.account.storage.balance.coins;
+    const reconstructed = verifyPage(account,index,rawPage,cursor,true,before);
+    const expected = rows.filter(row => row.target).map(row => row.tx);
+    assert.deepEqual(reconstructed.recovered,expected);
+    assert.equal(reconstructed.exact,expected.length);
+    const first = verifyPage(account,index,rawPage.slice(0,8),cursor,true,before);
+    const second = verifyPage(account,index,rawPage.slice(8),first.next,true,BigInt(first.previous_native_balance));
+    assert.deepEqual([...first.recovered,...second.recovered],expected);
+    assert.equal(second.previous_native_balance,reconstructed.previous_native_balance);
 });

@@ -219,7 +219,18 @@ python3 scripts/capture_wallet_code.py --store /workspace/jury-analytics-current
   --archive /workspace/jury-intermediate-proof/account-code --pages 40 --seconds 180
 ```
 
-Кандидат BOC собирается из проверенного формата кошелька, баланса JURY из журнала, предложенного TonAPI остатка TON и пересчитанной статистики хранения. Состояние принимается при точном совпадении с `state_update_new` из подтверждённой транзакции. `report-*.json` сохраняют несовпадения для точечного TVM replay через shard-архив. Повтор с теми же путями продолжает от последнего сохранённого хеша и LT. [Сериализация аккаунта в TON](https://github.com/ton-blockchain/ton/blob/master/crypto/block/transaction.cpp) · [Словарь статистики хранения](https://github.com/ton-blockchain/ton/blob/master/crypto/block/account-storage-stat.cpp)
+Кандидат BOC собирается из проверенного формата кошелька, баланса JURY из журнала, предложенного TonAPI остатка TON и пересчитанной статистики хранения. Состояние принимается при точном совпадении с `state_update_new` из подтверждённой транзакции. Сборщик проверяет общую точку финальности один раз за запуск. Он проверяет хеши всех транзакций в странице и восстанавливает состояния целевых строк. В новых отчётах `targets_only` фиксирует область счётчика `exact`. Повтор с теми же путями продолжает от последнего сохранённого хеша и LT. [Сериализация аккаунта в TON](https://github.com/ton-blockchain/ton/blob/master/crypto/block/transaction.cpp) · [Словарь статистики хранения](https://github.com/ton-blockchain/ton/blob/master/crypto/block/account-storage-stat.cpp)
+
+При сетевой остановке `retry_after_seconds` показывает рекомендуемую задержку до следующего обращения к тому же провайдеру. Повтор с `--provider toncenter-v2` использует отдельный официальный архив и тот же каталог контрольных точек. В этом режиме остаток TON для предыдущего состояния восстанавливается из входящей суммы, исходящих сумм и комиссий сырых транзакций. Результат также принимается только при полном совпадении хеша аккаунта. `--page-size` позволяет уменьшить размер ответа без смены очереди и архива.
+
+Сверка локального архива проверяет digest каждой сохранённой страницы и отчёта, непрерывность до контрольной точки и соответствие целей исходной очереди. Она отдельно считает ещё не просмотренные строки и состояния, которые не удалось восстановить. Параметр `--fallback` сохраняет только вторую группу в формате входа `capture_shard_history.py`.
+
+```sh
+python3 scripts/reconcile_wallet_code_archive.py \
+  --boundary /workspace/jury-boundary-proof/108169309 \
+  --queue /workspace/jury-intermediate-proof/pending-master-intervals-after-top10.json \
+  --archive /workspace/jury-intermediate-proof/account-code --fallback /path/to/shard-mismatches.json
+```
 
 Для каталога с архивом подтверждённых активаций `replay_wallet_intermediate.cjs` заново проверяет все BOC и сверяет результаты с сохранёнными. Сводка связывает проверенные файлы по digest. Сравнение владельцев при активации и на общей границе принимает именно этот результат повтора.
 

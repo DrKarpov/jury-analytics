@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {createRequire} = require('node:module');
+const {createInterface} = require('node:readline');
 const {verifyArchive} = require('./verify_boundary_finality.cjs');
 const {evidenceIO, readBoc, verifyAccountProof, MASTER_ACCOUNT} = require('./verify_boundary_proofs.cjs');
 const localRequire = createRequire(path.join(__dirname,'../tools/ton-proof/package.json'));
@@ -13,6 +14,26 @@ const STATUS = {active:'active', uninitialized:'uninit', frozen:'frozen', 'non-e
 const ZERO = '0'.repeat(64);
 const hex = cell => cell.hash(0).toString('hex');
 const uintHash = hash => BigInt('0x'+hash);
+
+function nativeCoins(value) {
+    const text = String(value);
+    if (!/^\d{1,37}$/.test(text)) return null;
+    const amount = BigInt(text);
+    return amount < (1n<<120n) ? amount : null;
+}
+
+function precedingBalance(transaction, after) {
+    if (after === null || transaction.description.type !== 'generic' ||
+        transaction.outMessagesCount !== transaction.outMessages.size) return null;
+    const incoming = transaction.inMessage?.info;
+    const credit = incoming?.type === 'internal' ? incoming.value.coins : 0n;
+    let before = after+transaction.totalFees.coins-credit;
+    for (const message of transaction.outMessages.values()) {
+        const info = message.info;
+        if (info.type === 'internal') before += info.value.coins+info.forwardFee;
+    }
+    return nativeCoins(before);
+}
 
 function storageStats(storage) {
     const seen = new Map();
@@ -68,9 +89,10 @@ function reconstruct(template, transaction, row, nativeBalance) {
     return null;
 }
 
-function verifyPage(model, rows, page, cursor) {
+function verifyPage(model, rows, page, cursor, targetsOnly=false, nativeCursor=undefined) {
     assert(Array.isArray(page) && page.length > 0 && page.length <= 100,'invalid account page size');
     let next = cursor;
+    let native = nativeCursor;
     const recovered = [];
     const unresolved = [];
     let exact = 0;
@@ -89,44 +111,91 @@ function verifyPage(model, rows, page, cursor) {
         const previous = tx.prevTransactionHash.toString(16).padStart(64,'0');
         assert(previous === (row.previous_tx ?? ZERO) && tx.prevTransactionLt === BigInt(row.previous_lt) &&
             tx.prevTransactionLt < tx.lt,'authenticated predecessor differs from history');
-        const text = String(input.end_balance);
-        const balance = /^\d{1,37}$/.test(text) ? BigInt(text) : -1n;
-        const state = balance >= 0n && balance < (1n<<120n) ? reconstruct(model,tx,row,balance) : null;
-        exact += Number(state !== null);
-        if (row.target) (state ? recovered : unresolved).push(row.tx);
+        if (!targetsOnly || row.target) {
+            const balance = nativeCoins(input.end_balance ?? native);
+            const state = balance === null ? null : reconstruct(model,tx,row,balance);
+            exact += Number(state !== null);
+            if (row.target) (state ? recovered : unresolved).push(row.tx);
+        }
+        if (nativeCursor !== undefined) native = precedingBalance(tx,nativeCoins(input.end_balance ?? native));
         next = {tx:previous,lt:String(tx.prevTransactionLt),state:row.state_before};
     }
-    return {next,transactions:page.length,exact,recovered,unresolved};
+    const result = {next,transactions:page.length,exact,recovered,unresolved};
+    if (nativeCursor !== undefined) result.previous_native_balance = native?.toString() ?? null;
+    return result;
 }
 
-async function main([folder, planFile, pageFile, priorFile]) {
-    assert(folder && planFile && pageFile,'usage: reconstruct_wallet_code.cjs BOUNDARY PLAN PAGE [PRIOR_REPORT]');
+function nativeFromCheckpoint(prior, priorFile, checked, model) {
+    if (!prior) return model.account.storage.balance.coins;
+    if (Object.hasOwn(prior,'previous_native_balance')) return nativeCoins(prior.previous_native_balance);
+    const name = path.basename(priorFile);
+    assert(/^report-\d{6}\.json$/.test(name),'invalid previous report filename');
+    const page = checked(path.join(path.dirname(priorFile),name.replace('report-','page-')));
+    assert.equal(page.digest,prior.page_digest,'previous raw page differs from its report');
+    const tail = page.transactions.at(-1);
+    const [root] = readBoc(tail.raw);
+    const tx = loadTransaction(root.beginParse());
+    assert.equal(tx.prevTransactionHash.toString(16).padStart(64,'0'),prior.next.tx,'previous page tip hash differs');
+    assert.equal(String(tx.prevTransactionLt),String(prior.next.lt),'previous page tip LT differs');
+    assert.equal(tx.stateUpdate.oldHash.toString('hex'),prior.next.state,'previous page tip state differs');
+    return precedingBalance(tx,nativeCoins(tail.end_balance));
+}
+
+async function makeVerifier(folder) {
     const {checked,digest} = await evidenceIO();
-    const plan = checked(planFile);
     const boundaryPlan = checked(path.join(folder,'plan.json'));
     const signed = await verifyArchive(folder);
     assert.deepEqual(signed.boundary,boundaryPlan.boundary,'boundary plan differs from finality proof');
-    assert(plan.version === 1 && plan.boundary_digest === boundaryPlan.digest,'wallet plan belongs to another boundary');
-    const tip = boundaryPlan.wallet_tips[plan.wallet];
-    assert(tip,'wallet absent from the boundary plan');
-    const dir = path.join(folder,'observations',plan.wallet.replace(':','_'));
-    const file = fs.readdirSync(dir).filter(name => /^state-\d{8}\.json$/.test(name)).sort().at(-1);
-    const evidence = checked(path.join(dir,file));
-    assert(evidence.account === plan.wallet && evidence.plan_digest === boundaryPlan.digest,'wallet observation differs from plan');
-    const model = template(evidence.raw,signed.boundary,plan.wallet,tip);
-    const prior = priorFile ? checked(priorFile) : null;
-    const page = checked(pageFile);
-    assert(page.version === 1 && page.plan_digest === plan.digest &&
-        (!prior || prior.plan_digest === plan.digest) && page.previous_digest === (prior?.digest ?? null),
-        'wallet page or prior report belongs to another plan');
-    assert(!prior || prior.finality_digest === signed.digest && prior.observation_digest === evidence.digest &&
-        prior.code_hash === WALLET_CODE,'prior report belongs to another boundary proof');
-    const cursor = prior?.next ?? {tx:tip.tx,lt:tip.lt,state:tip.state_after};
-    const rows = new Map(plan.rows.map(row => [row.tx,row]));
-    const result = verifyPage(model,rows,page.transactions,cursor);
-    const payload = {version:1,plan_digest:plan.digest,page_digest:page.digest,previous_digest:page.previous_digest,
-        observation_digest:evidence.digest,finality_digest:signed.digest,code_hash:WALLET_CODE,...result};
-    console.log(JSON.stringify({...payload,digest:digest(payload)}));
+    let active;
+    return function verify(planFile, pageFile, priorFile, targetsOnly=false) {
+        if (active?.file !== planFile) {
+            const plan = checked(planFile);
+            assert(plan.version === 1 && plan.boundary_digest === boundaryPlan.digest,'wallet plan belongs to another boundary');
+            const tip = boundaryPlan.wallet_tips[plan.wallet];
+            assert(tip,'wallet absent from the boundary plan');
+            const dir = path.join(folder,'observations',plan.wallet.replace(':','_'));
+            const file = fs.readdirSync(dir).filter(name => /^state-\d{8}\.json$/.test(name)).sort().at(-1);
+            const evidence = checked(path.join(dir,file));
+            assert(evidence.account === plan.wallet && evidence.plan_digest === boundaryPlan.digest,'wallet observation differs from plan');
+            const model = template(evidence.raw,signed.boundary,plan.wallet,tip);
+            active = {file:planFile,plan,tip,evidence,model,rows:new Map(plan.rows.map(row => [row.tx,row]))};
+        }
+        const {plan,tip,evidence,model,rows} = active;
+        const prior = priorFile ? checked(priorFile) : null;
+        const page = checked(pageFile);
+        assert(page.version === 1 && page.plan_digest === plan.digest &&
+            (!prior || prior.plan_digest === plan.digest) && page.previous_digest === (prior?.digest ?? null),
+            'wallet page or prior report belongs to another plan');
+        assert(!prior || prior.finality_digest === signed.digest && prior.observation_digest === evidence.digest &&
+            prior.code_hash === WALLET_CODE,'prior report belongs to another boundary proof');
+        const cursor = prior?.next ?? {tx:tip.tx,lt:tip.lt,state:tip.state_after};
+        const native = page.provider === 'toncenter-v2' ? nativeFromCheckpoint(prior,priorFile,checked,model) : undefined;
+        const result = verifyPage(model,rows,page.transactions,cursor,targetsOnly,native);
+        const payload = {version:1,plan_digest:plan.digest,page_digest:page.digest,previous_digest:page.previous_digest,
+            observation_digest:evidence.digest,finality_digest:signed.digest,code_hash:WALLET_CODE,...result};
+        if (targetsOnly) payload.targets_only = true;
+        return {...payload,digest:digest(payload)};
+    };
+}
+
+async function main([folder, planFile, pageFile, priorFile]) {
+    assert(folder && (planFile === '--stream' || planFile && pageFile),
+        'usage: reconstruct_wallet_code.cjs BOUNDARY PLAN PAGE [PRIOR_REPORT] | BOUNDARY --stream');
+    const verify = await makeVerifier(folder);
+    if (planFile !== '--stream') {
+        console.log(JSON.stringify(verify(planFile,pageFile,priorFile)));
+        return;
+    }
+    const input = createInterface({input:process.stdin,crlfDelay:Infinity});
+    for await (const line of input) {
+        try {
+            const files = JSON.parse(line);
+            const result = verify(files.plan,files.page,files.prior,true);
+            console.log(JSON.stringify({result}));
+        } catch (error) {
+            console.log(JSON.stringify({error:error.message}));
+        }
+    }
 }
 
 if (require.main === module) main(process.argv.slice(2)).catch(error => {

@@ -1,11 +1,16 @@
 """Verify historical JURY account states in pages linked to a proved wallet tip."""
 import argparse
+import base64
 import fcntl
 import json
+import math
 import subprocess
 import time
 from collections import defaultdict
+from contextlib import contextmanager
+from http.client import RemoteDisconnected
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 from balance_boundary import history
 from capture_shard_history import source
@@ -13,11 +18,49 @@ from continuation_shadow import require
 from delivery_journal import signed_delta
 from genesis_checkpoint import checked, signed
 from indexer import digest, integer, publish
-from provider import tonapi_request
+from provider import LEGACY_BASE, retry_delay, tonapi_request, toncenter_request
 from recovery import read
 
 
 NODE = Path(__file__).with_name('reconstruct_wallet_code.cjs')
+
+
+class PageRejected(ValueError):
+    pass
+
+
+def provider_backoff(error):
+    if isinstance(error, HTTPError):
+        if error.code not in (408, 429) and error.code < 500:
+            return None
+    elif not isinstance(error, (URLError, RemoteDisconnected, TimeoutError)):
+        return None
+    return max(30, math.ceil(retry_delay(error, 1)))
+
+
+@contextmanager
+def wallet_verifier(boundary):
+    command = ['node', str(NODE), str(boundary), '--stream']
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        def verify(plan, page, prior):
+            message = {'plan': str(plan), 'page': str(page), 'prior': str(prior) if prior else None}
+            try:
+                child.stdin.write(json.dumps(message)+'\n')
+                child.stdin.flush()
+            except BrokenPipeError as error:
+                raise RuntimeError('wallet verifier terminated') from error
+            line = child.stdout.readline()
+            if not line:
+                raise RuntimeError('wallet verifier terminated')
+            response = json.loads(line)
+            if 'error' in response:
+                raise PageRejected(response['error'])
+            return checked(response['result'])
+
+        try:
+            yield verify
+        finally:
+            child.stdin.close()
 
 
 def shard_results(folder, queue):
@@ -57,21 +100,30 @@ def wallet_inputs(historical, cohort):
     return rows
 
 
-def next_page(args, wallet, directory, plan, index, prior, before, deadline, fetch):
+def fetch_page(provider, fetch, wallet, cursor, limit, deadline):
+    if provider == 'toncenter-v2':
+        tx_hash = base64.b64encode(bytes.fromhex(cursor['tx'])).decode()
+        raw = toncenter_request(LEGACY_BASE, 'getTransactions', {'address': wallet, 'lt': cursor['lt'],
+                               'hash': tx_hash, 'limit': limit, 'archival': 'true'}, deadline)
+        require(raw.get('ok') is True, 'Toncenter archival transactions unavailable')
+        return [{'raw': base64.b64decode(row['data'],validate=True).hex()} for row in raw['result']]
+    raw = fetch(f'blockchain/accounts/{wallet}/transactions',
+                {'limit': limit, 'sort_order': 'desc', 'before_lt': integer(cursor['lt'])+1}, deadline=deadline)
+    return [{'raw': tx['raw'], 'end_balance': str(integer(tx['end_balance']))} for tx in raw['transactions']]
+
+
+def next_page(wallet, directory, plan, index, prior, cursor, deadline, fetch, verify, limit, provider):
     checkpoint = directory/f'page-{index:06d}.json'
     if not checkpoint.exists():
-        raw = fetch(f'blockchain/accounts/{wallet}/transactions',
-                    {'limit': 100, 'sort_order': 'desc', 'before_lt': before}, deadline=deadline)
-        payload = [{'raw': tx['raw'], 'end_balance': str(integer(tx['end_balance']))} for tx in raw['transactions']]
+        payload = fetch_page(provider,fetch,wallet,cursor,limit,deadline)
         require(payload, 'provider returned no transactions before the expected wallet tip')
         publish(signed({'version': 1, 'plan_digest': plan['digest'],
-                        'previous_digest': prior['digest'] if prior else None, 'transactions': payload}), checkpoint)
-    command = ['node', str(NODE), str(args.boundary), str(directory/'plan.json'), str(checkpoint)]
-    if prior:
-        command.append(str(directory/f'report-{index-1:06d}.json'))
+                        'previous_digest': prior['digest'] if prior else None, 'transactions': payload,
+                        'provider': provider}), checkpoint)
+    previous = directory/f'report-{index-1:06d}.json' if prior else None
     try:
-        result = checked(json.loads(subprocess.check_output(command)))
-    except subprocess.CalledProcessError:
+        result = verify(directory/'plan.json', checkpoint, previous)
+    except PageRejected:
         candidate = checked(read(checkpoint))
         checkpoint.replace(directory/f"rejected-{candidate['digest']}.json")
         raise
@@ -79,7 +131,7 @@ def next_page(args, wallet, directory, plan, index, prior, before, deadline, fet
     return result
 
 
-def run(args, fetch=tonapi_request):
+def run(args, verify, fetch=tonapi_request):
     started = time.monotonic()
     deadline = started+args.seconds
     queue = checked(read(args.queue))
@@ -111,6 +163,7 @@ def run(args, fetch=tonapi_request):
     already = 0
     pages = 0
     errors = []
+    backoff = None
     for wallet, pending in sorted(cohort.items(), key=lambda item: (-len(item[1]), item[0])):
         directory = args.archive/wallet.replace(':','_')
         progress = directory/'progress.json'
@@ -119,7 +172,7 @@ def run(args, fetch=tonapi_request):
         require(verified <= pending.keys(), 'wallet checkpoint contains foreign transactions')
         already += len(verified)
         completed.update(verified)
-        if len(verified) == len(pending) or pages >= args.pages or time.monotonic() >= deadline:
+        if backoff or len(verified) == len(pending) or pages >= args.pages or time.monotonic() >= deadline:
             continue
         plan = signed({'version': 1, 'wallet': wallet, 'boundary_digest': boundary['digest'], 'rows': rows[wallet]})
         directory.mkdir(exist_ok=True)
@@ -135,14 +188,17 @@ def run(args, fetch=tonapi_request):
         if prior:
             require(prior['digest'] == old['report_digest'], 'wallet checkpoint differs from the last page')
         tip = boundary['wallet_tips'][wallet]
-        next_lt = integer(prior['next']['lt']) if prior else tip['lt']
+        cursor = prior['next'] if prior else tip
         bottom = min(pending.values())
-        while pages < args.pages and time.monotonic() < deadline and next_lt >= bottom:
+        while pages < args.pages and time.monotonic() < deadline and integer(cursor['lt']) >= bottom:
             pages += 1
             try:
-                result = next_page(args, wallet, directory, plan, index, prior, next_lt+1, deadline, fetch)
-            except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
-                errors.append({'wallet': wallet, 'page': index, 'error': str(error)})
+                result = next_page(wallet, directory, plan, index, prior, cursor, deadline, fetch, verify,
+                                   args.page_size,args.provider)
+            except (OSError, ValueError, KeyError) as error:
+                if not isinstance(error, TimeoutError) or time.monotonic() < deadline:
+                    errors.append({'wallet': wallet, 'page': index, 'error': str(error)})
+                    backoff = provider_backoff(error)
                 break
             verified.update(result['recovered'])
             completed.update(result['recovered'])
@@ -150,11 +206,12 @@ def run(args, fetch=tonapi_request):
             publish(signed({'plan_digest': plan['digest'], 'pages': index, 'verified': sorted(verified),
                             'report_digest': result['digest']}), progress)
             prior = result
-            next_lt = integer(result['next']['lt'])
+            cursor = result['next']
     count = sum(map(len, cohort.values()))
     report = signed({'version': 1, 'input_digest': identity['digest'], 'total': count, 'verified': len(completed),
         'newly_verified': len(completed)-already, 'remaining': count-len(completed),
-        'pages_this_run': pages, 'errors': errors, 'elapsed_seconds': round(time.monotonic()-started, 3)})
+        'pages_this_run': pages, 'errors': errors, 'retry_after_seconds': backoff, 'provider': args.provider,
+        'elapsed_seconds': round(time.monotonic()-started, 3)})
     publish(report, args.archive/'status.json')
     return report
 
@@ -166,10 +223,13 @@ if __name__ == '__main__':
     parser.add_argument('--shards', type=Path, help='Existing verified shard replay archive to exclude')
     parser.add_argument('--seconds', type=int, default=180)
     parser.add_argument('--pages', type=int, default=40)
+    parser.add_argument('--page-size', type=int, default=100, help='Maximum transactions in a provider page')
+    parser.add_argument('--provider', choices=('tonapi','toncenter-v2'), default='tonapi')
     args = parser.parse_args()
-    if not 1 <= args.pages <= 500 or args.seconds <= 0:
-        parser.error('pages must be 1–500 and seconds must be positive')
+    if not 1 <= args.pages <= 500 or not 1 <= args.page_size <= 100 or args.seconds <= 0:
+        parser.error('pages must be 1–500, page-size 1–100 and seconds positive')
     args.archive.mkdir(parents=True, exist_ok=True)
     with (args.archive/'.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        print(json.dumps(run(args)))
+        with wallet_verifier(args.boundary) as verify:
+            print(json.dumps(run(args,verify)))
