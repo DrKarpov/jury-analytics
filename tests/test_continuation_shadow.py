@@ -20,6 +20,27 @@ def fixture():
     return state,record,second
 
 class ContinuationTests(unittest.TestCase):
+    def test_direct_tip_reuses_compared_rows_and_checks_state_continuity(self):
+        state, _, second = fixture()
+        primary = {**second, 'prev_trans_lt': '1', 'prev_trans_hash': state['prior'][1]}
+        def center(endpoint, params):
+            self.assertEqual(params['sort'], 'desc')
+            return {'transactions': [primary]}
+        def alternate(endpoint, params):
+            self.assertEqual(params['sort_order'], 'desc')
+            return {'transactions': [second]}
+
+        def compare(c, a, wallet):
+            return a
+
+        with patch('continuation_shadow.compare', side_effect=compare):
+            record, rows, complete = capture(W, state, 'master', ANCHOR+10, center, alternate)
+            self.assertEqual((rows, complete), ([second], True))
+            self.assertEqual(replay(record, state, 'master', ANCHOR+10, W), ([second], True))
+            bad_state = {**state, 'prior': (*state['prior'][:2], '00'*32)}
+            with self.assertRaisesRegex(ValueError, 'state hash gap'):
+                capture(W, bad_state, 'master', ANCHOR+10, center, alternate)
+
     def test_replay_continues_exact_chain(self):
         state,record,second=fixture()
         with patch('continuation_shadow.compare',side_effect=lambda c,a,w:c):

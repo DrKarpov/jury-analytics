@@ -16,6 +16,65 @@ def edge(side):
             'time':row['time'],'amount_raw':M['amount_raw']}
 RAW={'center':{'transactions':[{}]},'alternate':{}}
 class CounterpartTests(unittest.TestCase):
+    def test_batched_locations_and_wallet_rows_use_exact_hashes(self):
+        from counterpart_discovery import CounterpartBatch
+        from provider import address
+        import base64
+
+        one = edge('outgoing')
+        two = {**one, 'message': '44'*32}
+        received = []
+        for item, tx, lt in ((one, '55'*32, '13'), (two, '66'*32, '27')):
+            received.append({'hash': tx, 'account': B, 'lt': lt,
+                             'in_msg': {'hash': item['message']}})
+        calls = []
+
+        def center(endpoint, params):
+            calls.append(('center', endpoint, params['direction']))
+            self.assertEqual({base64.b64decode(value).hex() for value in params['msg_hash']},
+                             {one['message'], two['message']})
+            return {'transactions': list(reversed(received))}
+
+        def alternate(endpoint, params):
+            calls.append(('alternate', endpoint, params))
+            self.assertEqual(address(endpoint.split('/')[2]), B)
+            return {'transactions': [dict(received[0]), {'hash': '99'*32, 'lt': '20', 'account': {'address': B}},
+                                     {**received[1], 'hash': '77'*32}]}
+
+        def alternate_with_exact_fallback(endpoint, params):
+            if endpoint == 'blockchain/messages/'+two['message']+'/transaction':
+                calls.append(('exact', endpoint, params))
+                return received[1]
+            return alternate(endpoint, params)
+
+        batch = CounterpartBatch([one, two], center, alternate_with_exact_fallback)
+        self.assertEqual(batch.fetch(one), {'center': {'transactions': [received[0]]}, 'alternate': received[0]})
+        self.assertEqual(batch.fetch(two), {'center': {'transactions': [received[1]]}, 'alternate': received[1]})
+        self.assertEqual([call[0] for call in calls], ['center', 'alternate', 'exact'])
+
+    def test_ambiguous_locations_are_not_used_as_counterparts(self):
+        from counterpart_discovery import CounterpartBatch
+
+        first = edge('incoming')
+        second = {**first, 'message': '44'*32}
+        a = {'hash': '55'*32, 'account': A, 'lt': '7', 'out_msgs': [{'hash': first['message']}]}
+        b = {**a, 'hash': '66'*32, 'out_msgs': [{'hash': first['message']}, {'hash': second['message']}]}
+        queries = []
+
+        def center(endpoint, params):
+            queries.append(params['msg_hash'])
+            return {'transactions': [a,b]}
+
+        def alternate(endpoint, params):
+            self.assertEqual(endpoint, 'blockchain/transactions/'+b['hash'])
+            return b
+
+        batch = CounterpartBatch([first, second], center, alternate)
+        with self.assertRaisesRegex(ValueError, 'not unique'):
+            batch.fetch(first)
+        self.assertEqual(batch.fetch(second), {'center': {'transactions': [b]}, 'alternate': b})
+        self.assertEqual(len(queries), 1)
+
     def test_both_directions(self):
         for side,known,other in [('outgoing',S,R),('incoming',R,S)]:
             with patch('counterpart_discovery.compare',return_value=other):

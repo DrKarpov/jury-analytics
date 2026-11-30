@@ -4,14 +4,14 @@ Both ends must agree on exact internal message and LT order. A captured
 counterpart is evidence for discovery, not an account prefix or wallet balance.
 """
 import argparse,base64,json,time
-from collections import Counter
+from collections import Counter, defaultdict
 from functools import partial
 from pathlib import Path
 from continuation_shadow import require
 from continuation_store import load,post_anchor_frontier
 from genesis_checkpoint import ANCHOR,checked,signed,validate_master,validate_receipt
 from indexer import hash_id,integer,publish
-from provider import request,tonapi_request,paired,request_transaction_batch
+from provider import address,request,tonapi_request,paired,request_transaction_batch
 from recovery import read
 from wallet_history import compare,graph,load_wallets,successful,valid_internal
 
@@ -57,6 +57,93 @@ def fetch(edge,center,alternate):
         tx=hash_id(c['transactions'][0]['hash'])
         a=alternate(f'blockchain/transactions/{tx}',{})
     return {'center':c,'alternate':a}
+
+
+def locate_batch(edges, center):
+    direction = 'out' if edges[0]['side'] == 'incoming' else 'in'
+    matches = {edge['message']: [] for edge in edges}
+    encoded = [base64.b64encode(bytes.fromhex(mid)).decode('ascii') for mid in matches]
+    limit = len(encoded) * 2
+    center_rows = center('transactionsByMessage', {'msg_hash': encoded, 'direction': direction, 'limit': limit})['transactions']
+    require(len(center_rows) <= limit, 'counterpart location batch exceeds limit')
+    for row in center_rows:
+        messages = row['out_msgs'] if direction == 'out' else [row['in_msg']]
+        found = {hash_id(message['hash']) for message in messages if message} & matches.keys()
+        require(found, 'foreign transaction in counterpart location batch')
+        for mid in found:
+            matches[mid].append(row)
+    # A full page cannot prove uniqueness. Retry only the incomplete lookups.
+    return {mid: rows for mid, rows in matches.items() if len(rows) > 1 or (len(rows) == 1 and len(center_rows) < limit)}
+
+
+class CounterpartBatch:
+    """Keep two distinct providers while sharing requests within one bounded round."""
+
+    def __init__(self, edges, center, alternate):
+        self.center = center
+        self.alternate = alternate
+        self.edges = defaultdict(list)
+        for edge in edges:
+            self.edges[edge['side']].append(edge)
+        self.located = {}
+        self.wallet_pages = {}
+        self.batch_fallbacks = Counter()
+
+    def fetch(self, edge):
+        side, mid, wallet = edge['side'], edge['message'], edge['peer']
+        if side not in self.located:
+            edges = self.edges[side]
+            self.located[side] = {}
+            if len(edges) > 1:
+                try:
+                    self.located[side] = locate_batch(edges, self.center)
+                except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                    # A malformed response cannot supply evidence. Try the
+                    # individual lookups without repeating this failed batch.
+                    self.batch_fallbacks['invalid_location_batch'] += 1
+        located = self.located[side]
+        if mid not in located:
+            return fetch(edge, self.center, self.alternate)
+        rows = located[mid]
+        require(len(rows) == 1, 'counterpart not unique')
+        row = rows[0]
+        require(address(row['account']) == wallet, 'counterpart wallet differs')
+        tx = hash_id(row['hash'])
+        key = (side, wallet)
+        if key not in self.wallet_pages:
+            candidates = {hash_id(rows[0]['hash']): integer(rows[0]['lt']) for rows in located.values()
+                          if len(rows) == 1 and address(rows[0]['account']) == wallet}
+            self.wallet_pages[key] = {}
+            if len(candidates) > 1:
+                try:
+                    self.wallet_pages[key] = self.wallet_page(wallet, candidates)
+                except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                    self.batch_fallbacks['invalid_wallet_page'] += 1
+        other = self.wallet_pages[key].get(tx)
+        if other is None:
+            endpoint = f'blockchain/transactions/{tx}' if side == 'incoming' else f'blockchain/messages/{mid}/transaction'
+            other = self.alternate(endpoint, {})
+        return {'center': {'transactions': rows}, 'alternate': other}
+
+    def wallet_page(self, wallet, candidates):
+        lower, upper = min(candidates.values()), max(candidates.values())
+        params = {'sort_order': 'asc', 'limit': 100, 'after_lt': lower - 1, 'before_lt': upper + 1}
+        try:
+            rows = self.alternate(f'blockchain/accounts/{wallet}/transactions', params)['transactions']
+        except OSError as error:
+            if getattr(error, 'code', None) != 404:
+                raise
+            return {}
+        require(len(rows) <= params['limit'], 'counterpart wallet page exceeds limit')
+        selected = {}
+        for row in rows:
+            tx = hash_id(row['hash'])
+            if tx not in candidates:
+                continue
+            require(tx not in selected and integer(row['lt']) == candidates[tx], 'counterpart wallet page identity differs')
+            selected[tx] = row
+        return selected
+
 
 def record_key(edge):
     require(edge['side'] in ('incoming','outgoing') and hash_id(edge['message'])==edge['message'],'invalid frontier identity')
@@ -202,7 +289,9 @@ def run(store,center=request,alternate=tonapi_request,limit=20,seconds=80):
     if center is request:center=partial(center,deadline=deadline)
     if alternate is tonapi_request:alternate=partial(alternate,deadline=deadline)
     attempted=unified_attempted=0;stop=None
-    for e in ordered[:limit]:
+    selected=ordered[:limit]
+    batch=CounterpartBatch(selected,center,alternate)
+    for e in selected:
         if time.monotonic()>=deadline:stop='budget';break
         k=record_key(e);attempted+=1
         unified_attempted += k in unified_keys
@@ -214,7 +303,7 @@ def run(store,center=request,alternate=tonapi_request,limit=20,seconds=80):
                 origin_raw = fetch_origin(e, center, alternate)
                 original = (e['wallet'], origin_row(e, origin_raw))
                 origin = {'origin_raw': origin_raw}
-            raw=fetch(e,center,alternate)
+            raw=batch.fetch(e)
             other=counterpart(e,original[1],raw,target)
             rec=signed({'version':2 if origin else 1,'anchor':ANCHOR,'master_digest':md,'target':target,
                         'edge':e,'raw':raw,'counterpart':other,'observed_at':int(time.time()),**origin})
@@ -243,6 +332,7 @@ def run(store,center=request,alternate=tonapi_request,limit=20,seconds=80):
              'unified_only_attempted':unified_attempted, 'unified_only_confirmed':len(confirmed & unified_keys),
              'replayed_records':old_count,'persisted_records':len(records),'new_records':len(records)-old_count,
              'attempted_this_run':attempted,'confirmed_current_frontier_edges':len(confirmed),
+             'batch_fallbacks':dict(batch.batch_fallbacks),
              'confirmed_by_side':dict(Counter(active[k]['side'] for k in confirmed)),
              'confirmed_peer_accounts':len({active[k]['peer'] for k in confirmed}),
              'confirmed_peers_absent_from_historical_graph':len(new_peers),

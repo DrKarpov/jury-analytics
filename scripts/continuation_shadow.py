@@ -9,7 +9,7 @@ from functools import partial
 from pathlib import Path
 from canonical_movements import Observations
 from genesis_checkpoint import ANCHOR,checked,signed,validate_master,validate_receipt
-from indexer import digest,integer,publish
+from indexer import digest,hash_id,integer,publish
 from provider import request,tonapi_request,paired
 from recovery import read
 from wallet_history import compare,check_rows,graph,load_wallets
@@ -46,13 +46,17 @@ def capture(wallet,state,master_digest,target,center,alternate,size=100):
     endpoint=f'blockchain/accounts/{wallet}/transactions'
     c=center('transactions',{'account':wallet,'sort':'desc','limit':1,'end_utime':target})
     require(len(c['transactions'])==1,'no unique continuation tip')
-    lt=integer(c['transactions'][0]['lt'])
+    tip=c['transactions'][0]
+    lt=integer(tip['lt'])
     a=alternate(endpoint,{'sort_order':'desc','limit':1,'before_lt':lt+1})
     raw={'tip_center':c,'tip_alternate':a,'page_center':None,'page_alternate':None}
     prior=state['prior']
     if lt>prior[0]:
-        c,a=paired(lambda:center('transactions',{'account':wallet,'sort':'asc','limit':size,'start_lt':prior[0]+1,'end_lt':lt}),
-                   lambda:alternate(endpoint,{'sort_order':'asc','limit':size,'after_lt':prior[0],'before_lt':lt+1}))
+        # The tip already supplies a one-row page if it directly follows the
+        # saved prefix. Replay still compares both providers and state hashes.
+        if integer(tip['prev_trans_lt']) != prior[0] or hash_id(tip['prev_trans_hash']) != prior[1]:
+            c,a=paired(lambda:center('transactions',{'account':wallet,'sort':'asc','limit':size,'start_lt':prior[0]+1,'end_lt':lt}),
+                       lambda:alternate(endpoint,{'sort_order':'asc','limit':size,'after_lt':prior[0],'before_lt':lt+1}))
         raw.update(page_center=c,page_alternate=a)
     record=signed({'version':1,'anchor':ANCHOR,'target':target,'master_digest':master_digest,'wallet':wallet,
                    'base_head':state['head'],'prior':list(prior),'page_size':size,'raw':raw})
