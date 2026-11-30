@@ -1,9 +1,18 @@
 name: Update and audit persistent history
 on:
   workflow_dispatch:
+  workflow_run:
+    workflows:
+      - Reconstruct JURY genesis and delivery receipts
+      - Audit current JURY trace revisions
+      - Verify historical liquidity settlements
+      - Verify missing arbitrage legs across history
+    branches: [main]
+    types: [completed]
   push:
     branches: [main]
     paths:
+      - 'scripts/incremental.py'
       - 'scripts/continuation_store.py'
       - 'scripts/counterpart_discovery.py'
       - 'scripts/peer_prefix.py'
@@ -53,14 +62,42 @@ on:
   schedule:
     - cron: '7,22,37,52 * * * *'
 permissions:
-  contents: write
-  actions: read
-concurrency:
-  group: jury-persistent-data
-  cancel-in-progress: false
+  contents: read
+env:
+  RECOVERY_MAX_AGE_SECONDS: '2700'
 jobs:
+  wakeup:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      due: ${{ steps.check.outputs.due }}
+    steps:
+      - id: check
+        name: Check saved journal freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cutoff=$(gh api "repos/$GITHUB_REPOSITORY/contents/continuation/v1/pipeline-status.json?ref=data" --jq '.content' |
+            base64 --decode | jq -er '.target_timestamp | select(type == "number" and . > 0 and floor == .)')
+          age=$(($(date +%s) - cutoff))
+          echo "Saved journal age ${age}s"
+          if (( age > RECOVERY_MAX_AGE_SECONDS )); then echo 'due=true' >> "$GITHUB_OUTPUT"; fi
   ingest:
-    if: github.ref == 'refs/heads/main'
+    needs: wakeup
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || needs.wakeup.outputs.due == 'true') }}
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: jury-persistent-data
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
@@ -73,14 +110,30 @@ jobs:
         with:
           ref: data
           path: store
+      - name: Recheck freshness after entering the writer queue
+        id: admission
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == workflow_run ]]; then
+            cutoff=$(jq -er '.target_timestamp | select(type == "number" and . > 0 and floor == .)' store/continuation/v1/pipeline-status.json)
+            if (( $(date +%s) - cutoff <= RECOVERY_MAX_AGE_SECONDS )); then
+              echo 'Saved journal is within the freshness target.'
+              exit 0
+            fi
+          fi
+          echo 'run=true' >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
+        if: steps.admission.outputs.run == 'true'
         with:
           python-version: '3.12'
       - uses: actions/setup-node@v4
-        if: hashFiles('store/continuation/v1/signed-blocks/anchor/finality.json') != ''
+        if: steps.admission.outputs.run == 'true' && hashFiles('store/continuation/v1/signed-blocks/anchor/finality.json') != ''
         with:
           node-version: '22'
       - name: Check for saved seed
+        if: steps.admission.outputs.run == 'true'
         id: seed
         run: |
           if test -f store/seed/manifest.json; then
@@ -101,13 +154,15 @@ jobs:
           python3 source/scripts/recovery.py seed --input seed-input/staging --store store
           bash source/scripts/checkpoint.sh store 'Recover primary JURY history from staging artifact' ':(glob)seed/**/*.json'
       - name: Collect validated incremental segments
+        if: steps.admission.outputs.run == 'true'
         timeout-minutes: 6
         env:
           TONCENTER_API_KEY: ${{ secrets.TONCENTER_API_KEY }}
         run: |
-          python3 -u source/scripts/incremental.py --store store --max-windows 3
+          python3 -u source/scripts/incremental.py --store store --max-windows 12
           bash source/scripts/checkpoint.sh store 'Checkpoint incremental primary history' ':(glob)updates/batch-*.json' update-status.json
       - name: Refresh and persist independent holder observation
+        if: steps.admission.outputs.run == 'true'
         timeout-minutes: 2
         continue-on-error: true
         env:
@@ -117,6 +172,7 @@ jobs:
           python3 -u source/scripts/holder_state.py --store store
           bash source/scripts/checkpoint.sh store 'Checkpoint independent holder observation' holders/latest.json holders/status.json ':(glob)holders/daily/*.json'
       - name: Validate and run dependency-ordered shadow pipeline
+        if: steps.admission.outputs.run == 'true'
         timeout-minutes: 10
         env:
           TONCENTER_API_KEY: ${{ secrets.TONCENTER_API_KEY }}
@@ -148,7 +204,7 @@ jobs:
           fi
           python3 -u source/scripts/live_pipeline.py --store store --report pipeline-report/status.json "${signed_args[@]}"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.admission.outputs.run == 'true'
         with:
           name: live-pipeline-stage-report
           path: pipeline-report/

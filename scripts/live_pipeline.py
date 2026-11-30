@@ -21,7 +21,7 @@ STAGES=(
      'peer-status.json',('peer-prefixes','peer-status.json','peer-pending.json'),('pending_failure_peers',)),
     ('master','master_continuation.py',('--seconds','55'),80,
      'master/status.json',('master',),('pending_receipts',)),
-    ('unified','unified_shadow.py',('--limit','6','--seconds','40'),185,
+    ('unified','unified_shadow.py',('--limit','6','--seconds','40','--raw-limit','20'),185,
      'unified-status.json',('peer-accounts','unified-status.json','unified-frontier.json','unified-pending.json','ledger-status.json','ledger-repair.json','execution-observations','execution-status.json','execution-pending.json','balance-diagnostic.json','holder-candidates','holder-prefixes','holder-accounts','holder-discovery-status.json','holder-discovery-pending.json','holder-cursor-pending.json','economic-status.json','economic-raw','master-wallet-prefixes','master-wallet-prefix-pending.json','master-wallet-accounts','master-wallet-cursor-pending.json'),('peer_pending_failures','holder_pending_failures','master_wallet_pending_failures','master_roots_without_rows')),
 )
 

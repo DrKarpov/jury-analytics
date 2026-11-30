@@ -7,6 +7,7 @@ from provider import request
 from recovery import load_seed, read, check_candidate
 
 MAX_WINDOW=3600
+MAX_CATCHUP_WINDOWS=12
 MAX_TRACES=300
 
 def ordered(rows):
@@ -127,7 +128,7 @@ def build_update(h,fetch,target,max_traces=MAX_TRACES):
     return b
 
 def advance(store, fetch=request, target=None, seed=None, max_windows=1):
-    if not 1 <= max_windows <= 3:
+    if not 1 <= max_windows <= MAX_CATCHUP_WINDOWS:
         raise ValueError('invalid catch-up window limit')
     h = load_history(store, seed)
     target = int(time.time()) - 180 if target is None else target
@@ -163,6 +164,9 @@ def advance(store, fetch=request, target=None, seed=None, max_windows=1):
         windows += 1
         new_transfers += len(batch['transfers'])
         late_transfers += batch['late_transfers']
+
+    if stop_reason is None and windows == max_windows and h.cutoff < target:
+        stop_reason = 'window_limit'
 
     report = {'status': 'primary_unverified', 'seed_digest': h.seed, 'head_digest': h.head,
               'cutoff': h.cutoff, 'transfer_count': len(h.transfers), 'trace_count': len(h.traces),

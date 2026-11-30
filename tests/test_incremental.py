@@ -62,10 +62,11 @@ class IncrementalTests(unittest.TestCase):
         c=seed()
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
-            report=advance(p,fixture([row(1)],[swap()]),100000,c,max_windows=3)
-            self.assertEqual(report['windows'],3)
-            self.assertEqual(load_history(p,c).cutoff,10901)
-            self.assertEqual(len(list((p/'updates').glob('batch-*.json'))),3)
+            report=advance(p,fixture([row(1)],[swap()]),8 * 3600 + 500,c,max_windows=12)
+            self.assertEqual(report['windows'],9)
+            self.assertEqual(report['remaining_seconds'],0)
+            self.assertEqual(load_history(p,c).cutoff,8 * 3600 + 500)
+            self.assertEqual(len(list((p/'updates').glob('batch-*.json'))),9)
 
     def test_catchup_keeps_completed_windows_if_provider_fails(self):
         c=seed()

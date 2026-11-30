@@ -143,8 +143,8 @@ class RawTraceEvidenceTests(unittest.TestCase):
             'retry': ({'claim': None}, {'time': 1795086127}),
         }
         routes = {
-            'ston': ([({}, {'time': 1795087600})], ['stonfi_v2']),
-            'dedust': ([({}, {'time': 1795125026})], ['dedust_v2']),
+            'ston': ([({}, {'time': 1795087600})], ['stonfi_v2'], 1795087600),
+            'dedust': ([({}, {'time': 1795125026})], ['dedust_v2'], 1795125026),
         }
         pending = {'retry': {'at': 1795885000}}
         self.assertEqual(select_queue(direct, routes, {}, pending, {}, 1795885601),
