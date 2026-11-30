@@ -4,7 +4,7 @@ from collections import Counter, defaultdict, deque
 from functools import partial
 
 from dex_history import LIMIT as CONTRACT_LIMIT, load_history as load_contract_history
-from dex_settlement import inspect_settlements
+from dex_settlement import MOON_JURY_POOLS, inspect_settlements
 from direct_transfer_adapter import RULE, evaluate, unresolved
 from economic_backfill import PLAN_LIMIT, plan_record
 from economic_trace_store import ARCHIVE_VERSION, archive_capture, capture_path, replay
@@ -16,13 +16,17 @@ from recovery import read
 
 ROUTE_RULE = 'raw_route_inputs_v1'
 RETRY_SECONDS = 600
-TERMINAL = {'supported', 'unsupported', 'route_inputs_available'}
+TERMINAL = {'supported', 'unsupported', 'route_inputs_available', 'awaiting_paired_deliveries'}
 
 
 def candidates(records, history):
     direct = {}
     grouped = defaultdict(list)
     venues = defaultdict(set)
+    if history is not None:
+        for trace, rows in history.traces.items():
+            if any(row['source'] in MOON_JURY_POOLS or row['destination'] in MOON_JURY_POOLS for row in rows):
+                venues[trace].add('moon_clmm')
     for movement in records:
         if movement['status'] in ('no_indexed_endpoint', 'ambiguous_indexed_endpoint',
                                   'indexed_endpoint_conflict'):
@@ -31,13 +35,19 @@ def candidates(records, history):
         indexed = next(idx for idx in history.traces[trace] if idx['tx'] == movement['index_tx'])
         grouped[trace].append((movement, indexed))
         claim = movement['claim'] or {}
-        if claim.get('venue') in ('stonfi_v2', 'dedust_v2'):
+        if claim.get('venue') in ('stonfi_v2','dedust_v2','moon_clmm'):
             venues[trace].add(claim['venue'])
+        if claim.get('venue') == 'moon':
+            venues[trace].add('moon_clmm')
         if (movement['status'] in ('bound_transfer_claim', 'delivery_bound_no_economic_claim') and
                 len(history.traces[trace]) == 1 and indexed['tx'] == movement['sender_tx'] and
                 all(c['kind'] == 'transfer' for c in history.events.get(trace, []))):
             direct[trace] = (movement, indexed)
-    routes = {t: (sorted(grouped[t], key=lambda x: x[0]['movement_id']), sorted(v)) for t, v in venues.items()}
+    for trace in venues:
+        direct.pop(trace,None)
+    routes = {t: (sorted(grouped[t], key=lambda x: x[0]['movement_id']),
+                  sorted(v,key=lambda name:(name!='moon_clmm',name)),
+                  min(row['time'] for row in history.traces[t])) for t,v in venues.items()}
     return direct, routes
 
 
@@ -76,8 +86,9 @@ def inspect_routes(raw, trace, legs, observed, contract_history=None):
             issues[unresolved(ex)['category']] += 1
     causal_edges.sort(key=lambda x: (x['sender_tx'], x['recipient_tx'], x['message']))
     complete = not issues and not result['unresolved_deliveries']
-    result['settlement'] = inspect_settlements(graph, legs, observed, contract_history or {}) if complete else None
-    return {**result, 'status': 'route_inputs_available' if complete else 'partial_route_inputs',
+    result['settlement'] = inspect_settlements(graph, legs, observed, contract_history or {}) if complete and legs else None
+    status = ('route_inputs_available' if legs else 'awaiting_paired_deliveries') if complete else 'partial_route_inputs'
+    return {**result, 'status': status,
             'graph_issue_counts': dict(issues), 'causal_edges': causal_edges,
             'external_output_messages': [
                 {'sender_tx': tx_id, 'message': msg}
@@ -97,11 +108,11 @@ def select_queue(direct, routes, active, pending, verdicts, now):
             lanes['legacy_transfer' if m['claim'] else (
                 'recent_unclassified' if idx['time'] > ANCHOR else 'historical_unclassified'
             )].append((idx['time'], trace))
-    for trace, (legs, venues) in routes.items():
+    for trace, (_, venues, first_seen) in routes.items():
         if eligible(trace):
-            lanes[venues[0]].append((min(idx['time'] for _, idx in legs), trace))
+            lanes[venues[0]].append((first_seen,trace))
     queue = []
-    order = ('legacy_transfer', 'historical_unclassified', 'recent_unclassified', 'stonfi_v2', 'dedust_v2')
+    order = ('moon_clmm','legacy_transfer','historical_unclassified','recent_unclassified','stonfi_v2','dedust_v2')
     fresh = [deque(sorted(pair for pair in lanes[lane] if pair[1] not in pending and pair[1] not in active))
              for lane in order]
     retry = deque(sorted(
@@ -109,7 +120,9 @@ def select_queue(direct, routes, active, pending, verdicts, now):
         for lane in lanes.values() for _, trace in lane if trace in pending or trace in active
     ))
     while any(fresh) or retry:
-        queue.extend(lane.popleft()[1] for lane in fresh if lane)
+        for name,lane in zip(order,fresh,strict=True):
+            slots = 3 if name=='moon_clmm' else 1
+            queue.extend(lane.popleft()[1] for _ in range(min(slots,len(lane))))
         if retry:
             queue.append(retry.popleft()[1])
     return queue

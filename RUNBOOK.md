@@ -31,6 +31,8 @@ python3 scripts/live_pipeline.py --store /path/to/disposable-data \
 3. Pages собирает артефакт из pinned checkout двух веток. Проверки Python, JS и реального browser smoke обязательны. Перед deploy job повторно проверяет source/data SHA, чтобы ручной повтор старого job не опубликовал устаревший артефакт. При superseded build запускать новую сборку из актуальных refs. При невалидном build/deploy остаётся прошлый успешный релиз.
 4. Для проверки восстановления из истории воспроизвести бета-артефакт из зафиксированных коммитов. Рабочая база, логи и raw repair evidence остаются в checkout данных. Git backup следует делать отдельным `git bundle` или mirror обеих веток в независимое хранилище. Политика retention и тест из внешнего backup остаются открыты.
 
+Recovery обрабатывает до двенадцати одночасовых окон за запуск в пределах сетевого бюджета. Полностью проверенные окна сохраняются последовательно. Если бюджет окон исчерпан, `stop_reason=window_limit` и `remaining_seconds` показывают причину и остаток. После успешных Genesis, аудита, DeDust liquidity и arbitrage в `main` recovery дополнительно проверяет возраст последнего сохранённого журнала. При возрасте больше 45 минут он входит в общую очередь записи `data` и повторно измеряет возраст перед работой. События `workflow_run` учитываются отдельно от cron.
+
 ```sh
 git worktree add --detach ../jury-data-check bde145dae1afc55a2275c46adf553806f0ac792c
 JURY_HISTORY_FIXTURES=../jury-data-check python3 -m unittest discover -s tests -v

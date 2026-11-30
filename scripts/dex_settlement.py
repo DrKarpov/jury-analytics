@@ -1,4 +1,4 @@
-"""BOC-backed native/JURY legs for documented STON.fi v2 and DeDust CPMM v2 paths.
+"""BOC-backed native/JURY legs for documented TON DEX paths.
 
 Every proof refers to one delivered JURY movement and independently reports
 the historical code evidence. Route-wide PnL, fee inference and unsupported
@@ -17,8 +17,13 @@ STON_SWAP_OK = 0xc64370e5
 PAY_NATIVE, NOTIFY, DEDUST_PAYOUT = '0xa5a7cbf8', '0x7362d09c', '0x3216ca09'
 DEDUST_EVENT, DEDUST_SWAP, PAY_JETTON = 0x78e79ba4, 0xc442500f, 0xcbc33949
 TRANSFER = '0x0f8a7ea5'
+MOON_SWAP, MOON_RESULT, MOON_REFUND = '0xd151210f', '0x9d142643', '0xff32da99'
+MOON_TERMINAL_PAYLOAD = 0xfa45056b
+MOON_JURY_POOL = '0:31dcb65fbfce43d2bbd9dc495e4dfa430e7f5f373899d058e97856a57d8b78a8'
+MOON_JURY_POOLS = frozenset((MOON_JURY_POOL,
+    '0:838fa24ea9f90c5634077eb86b842f3c570b72d0e48811f1ab400dca5246f734'))
 FEE_NAMES = ('lp', 'creator', 'protocol', 'partner', 'referrer')
-RULE = 'native_dex_settlement_v1'
+RULE = 'native_dex_settlement_v2'
 
 # Exact historical code families observed with these documented ABI paths.
 # Adding a family requires a new reviewed rule or additional pinned evidence.
@@ -27,6 +32,11 @@ CODE_FAMILIES = {
     'ston_router': 'a7e2f92c4bccbdbaaa0c083aa1da9762b52023134234adeb3b7bc8e72dbd1182',
     'ston_pton': 'ed91066ad36ee3aaaff29e78db287acb51376292ea0e01bca1b92c97cdf0421b',
     'dedust_cpmm': POOL_CODE,
+    'moon_clmm': frozenset((
+        'dfa9fd42df3347715c99841052ac7395927fa3bf00dec27912ae922387beac91',
+        '2d2bea0e2a772d6f2d5dcff2fb5179d2c749fba292de2173fdaa5631c2ccb7fb',
+        'f459a6bec03d2418d7f33c5981c54e620ef1066b0f422cb12a723696cbf56bb1',
+    )),
 }
 
 
@@ -205,6 +215,77 @@ def dedust_swap(graph, pool, legs, observed):
     return proof, {'dedust_cpmm': pool}
 
 
+def moon_request_receiver(data):
+    excess = data.address()
+    data.uint(256)  # Price limit, not a transfer amount.
+    fulfill = data.maybe_ref()
+    data.maybe_ref()  # Rejection callback does not establish settlement.
+    data.end()
+    if fulfill is None:
+        return excess
+    receiver = fulfill.address()
+    fulfill.maybe_ref()
+    fulfill.end()
+    return receiver
+
+
+def moon_swap(graph, pool, legs, observed):
+    address_pool = account(graph.txs[pool])
+    incoming = op(graph.txs[pool]['in_msg'])
+    need(not any(op(m) == MOON_REFUND for _, m in graph.children[pool]),
+         'Moon native refund requires separate settlement')
+    if incoming == MOON_SWAP:
+        sender, _ = graph.incoming(pool, MOON_SWAP)
+        owner = account(graph.txs[sender])
+        request, attached = payload(graph,pool,MOON_SWAP)
+        query, native = request.uint(64),request.coins()
+        receiver = moon_request_receiver(request)
+        need(0 < native <= attached and receiver,'invalid Moon native input')
+        need(len(graph.children[pool]) == 1,'Moon buy with extra outputs requires separate settlement')
+        payout, _ = graph.edge(pool,TRANSFER)
+        result_body, _ = payload(graph,payout,TRANSFER)
+        payout_query, jury, destination = result_body.uint(64),result_body.coins(),result_body.address()
+        result_body.address()  # Excess destination.
+        result_body.maybe_ref()
+        result_body.coins()  # Forwarding funds are not consideration.
+        success = result_body.either()
+        need(success.uint(32) == int(MOON_RESULT,16),'Moon Jetton output is not a swap result')
+        success.maybe_ref()
+        success.end()
+        need(payout_query == query and destination == receiver and jury > 0,'Moon buy payout differs')
+        movement = jury_leg(graph,legs,observed,sender=payout,source=address_pool,
+                            destination=receiver,amount=jury)
+        side = 'buy'
+    else:
+        query, jury, owner, request = notification(graph,pool)
+        opcode = request.uint(32)
+        if opcode == int(MOON_SWAP,16):
+            receiver = moon_request_receiver(request)
+        else:
+            need(opcode == MOON_TERMINAL_PAYLOAD and address_pool == MOON_JURY_POOL,
+                 'unrecognized Moon sell payload or market')
+            receiver = request.address()
+            request.coins()  # Application field, never used as the paid quote.
+            request.maybe_ref()  # Application callbacks are opaque to the settlement amount.
+            request.maybe_ref()
+            request.end()
+        need(owner and receiver and jury > 0,'invalid Moon Jetton input')
+        wallet, _ = graph.incoming(pool,NOTIFY)
+        movement = jury_leg(graph,legs,observed,recipient=wallet,source=owner,
+                            destination=address_pool,amount=jury)
+        need(not any(op(m) == TRANSFER for _, m in graph.children[pool]),
+             'Moon Jetton refund requires separate settlement')
+        payout, _ = graph.edge(pool,MOON_RESULT,receiver)
+        result_body, attached = payload(graph,payout,MOON_RESULT)
+        paid_query, native = result_body.uint(64),result_body.coins()
+        result_body.maybe_ref()
+        result_body.end()
+        need(query == paid_query and 0 < native <= attached,'Moon native payout differs')
+        side = 'sell'
+    return result('moon_clmm',side,pool,owner,receiver,movement,jury,native,attached,
+                  query_id=str(query),fees_raw=None), {'moon_clmm':pool}
+
+
 def historical_code(graph, tx_id, role, center):
     """Check finalized Toncenter state against the serialized TonAPI transaction."""
     if tx_id not in center:
@@ -233,7 +314,9 @@ def historical_code(graph, tx_id, role, center):
                      hash_id(tx['account_state_before']['hash']),
                      'contradictory', 'historical predecessor state differs from the trace')
             before = predecessor['account_state_after'].get('code_hash')
-    if any(h is not None and hash_id(h) != expected for h in (before, after)):
+    valid = (expected,) if isinstance(expected,str) else expected
+    versions = {hash_id(h) for h in (before,after) if h is not None}
+    if not versions.issubset(valid) or len(versions) > 1:
         return 'unknown_version'
     return 'matched' if before is not None and after is not None else 'missing'
 
@@ -247,6 +330,9 @@ def inspect_settlements(graph, legs, observed, center):
             adapter = ston_swap
         elif external_swap and incoming in (PAY_NATIVE, NOTIFY):
             adapter = dedust_swap
+        elif incoming == MOON_SWAP or (incoming == NOTIFY and
+                any(op(m) == MOON_RESULT for _, m in graph.children[tx_id])):
+            adapter = moon_swap
         else:
             continue
         try:
@@ -259,8 +345,22 @@ def inspect_settlements(graph, legs, observed, center):
             detail = unresolved(ex)
             unresolved_cases[detail['category'] + ': ' + detail['reason']] += 1
     counts = Counter(proof['movement_id'] for proof in proofs)
-    conflicts = sum(count > 1 for count in counts.values())
+    shared = set()
+    for mid, count in counts.items():
+        if count != 2:
+            continue
+        a, b = (proof for proof in proofs if proof['movement_id'] == mid)
+        # A direct delivery between pools can settle a buy and a sell.
+        # Both adapters bind the same serialized endpoints independently.
+        buy,sell = (a,b) if a['side']=='buy' else (b,a)
+        buy_sender = buy['contracts'].get('ston_router',buy['pool_tx'])
+        if (buy['side']=='buy' and sell['side']=='sell' and buy['pool_tx']!=sell['pool_tx'] and
+                buy['recipient']==account(graph.txs[sell['pool_tx']]) and
+                sell['owner']==account(graph.txs[buy_sender])):
+            shared.add(mid)
+    conflicts = sum(count > 1 and mid not in shared for mid, count in counts.items())
     if conflicts:
         unresolved_cases['contradictory: competing settlements for one JURY movement'] += conflicts
-    return {'rule': RULE, 'proofs': [proof for proof in proofs if counts[proof['movement_id']] == 1],
+    return {'rule': RULE, 'proofs': [({**proof,'shared_pool_delivery':True} if proof['movement_id'] in shared else proof)
+                                    for proof in proofs if counts[proof['movement_id']] == 1 or proof['movement_id'] in shared],
             'unresolved': dict(unresolved_cases)}
