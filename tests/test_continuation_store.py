@@ -13,6 +13,49 @@ def base():
 def rec(target,head='next'):
     return {'target':target,'digest':head,'observed_at':target+10,'raw':{'tip_center':{'transactions':[{}]},'tip_alternate':{'transactions':[{}]}}}
 class PersistentContinuationTests(unittest.TestCase):
+    def test_exhausting_local_budget_keeps_wallet_eligible_for_next_run(self):
+        from tempfile import TemporaryDirectory
+
+        from continuation_store import run
+        from indexer import publish
+        from provider import BUDGET_EXHAUSTED
+
+        initial = base()
+        initial['rows'][0].update(time=ANCHOR, **{'in':None, 'out':[], 'aborted':False, 'alternate_success':True})
+        with TemporaryDirectory() as directory:
+            store = Path(directory)
+            (store/'genesis'/'v1').mkdir(parents=True)
+            publish({'digest':'master'},store/'genesis'/'v1'/'master.json')
+            publish({'cutoff':ANCHOR+10},store/'update-status.json')
+            with patch('continuation_store.validate_master',return_value={}), \
+                 patch('continuation_store.load_wallets',return_value={W:initial}), \
+                 patch('continuation_store.graph',return_value=({W},{W},{},set())), \
+                 patch('continuation_store.capture',side_effect=TimeoutError(BUDGET_EXHAUSTED)):
+                status = run(store,limit=1)
+            self.assertEqual(status['attempted_this_run'],1)
+            self.assertEqual(status['stop_reason'],'budget')
+            self.assertEqual(status['pending_failure_accounts'],0)
+
+    def test_unified_frontier_nominates_only_uncovered_regular_wallets(self):
+        from continuation_store import regular_frontier_weights
+
+        legacy = [{'side':'incoming', 'message':'overlap', 'peer':'regular'}]
+        upper = ANCHOR+100
+        repair = {'target_timestamp':upper, 'tasks':[
+            {'route':'refresh_regular_cursor', 'side':'incoming', 'message':'overlap', 'peer':'regular', 'time':upper-3},
+            {'route':'start_regular_cursor', 'side':'incoming', 'message':'from-peer', 'peer':'new', 'time':upper-3},
+            {'route':'refresh_regular_cursor', 'side':'outgoing', 'message':'to-peer', 'peer':'late', 'time':upper-3},
+            {'route':'refresh_regular_cursor', 'side':'incoming', 'message':'covered', 'peer':'covered', 'time':upper-3},
+            {'route':'refresh_regular_cursor', 'side':'outgoing', 'message':'foreign', 'peer':'foreign', 'time':upper-3},
+            {'route':'refresh_peer_prefix', 'side':'outgoing', 'message':'peer-only', 'peer':'new', 'time':upper-3},
+        ]}
+        cursors = {w:{'tip_reached':True, 'target':upper-3} for w in ('covered', 'late')}
+        eligible = {'regular', 'new', 'late', 'covered'}
+        weights, added = regular_frontier_weights(legacy, repair, cursors, eligible, upper+1)
+        self.assertEqual(weights, {'regular':1, 'new':1, 'late':1})
+        self.assertEqual(added, {'new':1, 'late':1})
+        self.assertEqual(regular_frontier_weights(legacy, repair, cursors, eligible, upper-1), ({'regular':1}, {}))
+
     def test_partial_page_continues_same_pinned_tip(self):
         c=cursor(base());target=ANCHOR+10
         with patch('continuation_store.replay',return_value=([row(2)],False)),patch('wallet_history.compare',return_value=row(3)):

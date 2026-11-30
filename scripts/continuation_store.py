@@ -10,12 +10,14 @@ from pathlib import Path
 from canonical_movements import Observations
 from balance_diagnostic import previous_discrepancies
 from delivery_journal import signed_delta
-from continuation_shadow import capture,replay,require
+from continuation_shadow import capture,grouped_tips,replay,require
 from genesis_checkpoint import ANCHOR,checked,signed,validate_master,validate_receipt
 from indexer import digest,integer,publish
-from provider import request,tonapi_request
+from provider import BUDGET_EXHAUSTED,request,tonapi_request
 from recovery import read
-from wallet_history import graph,key,load_wallets,successful,valid_internal,negative_inbound_hints
+from wallet_history import graph,key,load_wallets,successful,valid_internal,previous_repair_plan,negative_inbound_tasks
+
+TIP_BATCH_SIZE = 6
 
 def cursor(base):
     require(base['complete'] and base['rows'],'historical account prefix incomplete')
@@ -139,6 +141,30 @@ def live_negative_focus(hints,cursors,eligible,target):
         focus[w]+=1
     return focus
 
+
+def regular_frontier_weights(legacy,repair,cursors,eligible,target):
+    edges = {(e['side'],e['message']):e['peer'] for e in legacy if e['peer'] in eligible}
+    added = {}
+    if repair is not None and ANCHOR < repair['target_timestamp'] <= target:
+        cutoff = repair['target_timestamp']
+        for task in repair['tasks']:
+            wallet = task.get('peer')
+            if wallet not in eligible or task['route'] not in ('refresh_regular_cursor','start_regular_cursor'):
+                continue
+            side, stamp = task['side'], integer(task['time'])
+            key = (side,task['message'])
+            if key in edges or not ANCHOR < stamp <= cutoff:
+                continue
+            # A sender precedes the observed receipt. The receipt for an
+            # observed send may be later, up to the repair plan's cutoff.
+            bound = stamp if side == 'incoming' else cutoff
+            current = cursors.get(wallet)
+            if current and current['tip_reached'] and current['target'] >= bound:
+                continue
+            added[key] = wallet
+    extra = Counter(added.values())
+    return Counter(edges.values()) + extra, extra
+
 def balance_priority(rows,stamp,cursors,eligible,target):
     # A discrepancy is not a balance error. Stop chasing a stale hint when
     # the known wallet has already been observed through its snapshot time.
@@ -175,8 +201,9 @@ def run(store,center=request,alternate=tonapi_request,limit=12,seconds=90):
     now=int(time.time())
     def get(w):return cursors[w] if w in cursors else cursor(states[w])
     current_frontier=post_anchor_frontier(states,cursors,roots)
-    weights=Counter(e['peer'] for e in current_frontier['edges'] if e['peer'] in eligible)
-    hints=negative_inbound_hints(store,md)
+    repair=previous_repair_plan(store,md)
+    weights,unified_weights=regular_frontier_weights(current_frontier['edges'],repair,cursors,eligible,target)
+    hints=negative_inbound_tasks(repair)
     negative_focus=live_negative_focus(hints,cursors,eligible,target)
     balance_rows,balance_stamp=previous_discrepancies(store,md,target)
     balance_focus=balance_priority(balance_rows,balance_stamp,cursors,eligible,target)
@@ -197,16 +224,34 @@ def run(store,center=request,alternate=tonapi_request,limit=12,seconds=90):
     deadline=time.monotonic()+seconds
     if center is request:center=partial(center,deadline=deadline)
     if alternate is tonapi_request:alternate=partial(alternate,deadline=deadline)
+    # An unfinished chain keeps its original cutoff and pinned tip.
+    ready=[w for w in todo if w not in cursors or cursors[w]['tip_reached']]
+    batches=[ready[i:i+TIP_BATCH_SIZE] for i in range(0,len(ready),TIP_BATCH_SIZE)]
+    batch_for={w:i for i,batch in enumerate(batches) if len(batch)>1 for w in batch}
+    tips_by_batch={}
+    invalid_batches=used_grouped_tips=0
     attempted=written=new_count=resumed=resumed_rows=0;stop=None
     for w in todo:
         if time.monotonic()>=deadline:stop='budget';break
         attempted+=1;c=get(w);want=next_target(c,target)
         try:
-            record,rows,complete=capture(w,c['prefix'],md,want,center,alternate)
+            batch=batch_for.get(w)
+            if batch is not None and batch not in tips_by_batch:
+                try:
+                    tips_by_batch[batch]=grouped_tips(center,batches[batch],target)
+                except (ValueError,KeyError,TypeError,AttributeError,IndexError):
+                    invalid_batches+=1
+                    tips_by_batch[batch]={}
+            tip=tips_by_batch.get(batch,{}).get(w)
+            used_grouped_tips+=tip is not None
+            record,rows,complete=capture(w,c['prefix'],md,want,center,alternate,center_tip=tip)
             record=signed({**{k:v for k,v in record.items() if k!='digest'},'observed_at':int(time.time())})
             advanced=apply(c,record,w,md)
             require(len(advanced['new_rows'])-len(c['new_rows'])==len(rows) and advanced['tip_reached']==complete,'capture/replay mismatch')
         except OSError as e:
+            if isinstance(e,TimeoutError) and (str(e)==BUDGET_EXHAUSTED or time.monotonic()>=deadline):
+                stop='budget'
+                break
             failures[w]={'at':int(time.time()),'reason':type(e).__name__+': '+str(e)[:180]};stop=type(e).__name__;break
         except (ValueError,KeyError,TypeError,AttributeError,IndexError) as e:
             failures[w]={'at':int(time.time()),'reason':str(e)[:200]};continue
@@ -242,7 +287,11 @@ def run(store,center=request,alternate=tonapi_request,limit=12,seconds=90):
         'total_envelopes':sum(c['pages'] for c in restored.values()),
         'total_new_rows':sum(len(c['new_rows']) for c in restored.values()),
         'attempted_this_run':attempted,'envelopes_this_run':written,'new_rows_this_run':new_count,
+        'grouped_tip_batches':len(tips_by_batch),'invalid_tip_batches':invalid_batches,'grouped_tip_lookups':used_grouped_tips,
         'frontier_priority_candidate_accounts':len(weights),'selected_accounts_with_frontier_messages':focused_selected,
+        'unified_frontier_extra_messages':sum(unified_weights.values()),
+        'unified_frontier_candidate_accounts':len(unified_weights),
+        'selected_accounts_with_unified_frontier_messages':sum(w in unified_weights for w in todo),
         'negative_net_inbound_priority_accounts':len(negative_focus),'selected_negative_net_inbound_accounts':negative_selected,
         'holder_sender_hint_counts_before':holder_hint_counts,'holder_sender_hint_counts_after':remaining_holder_counts,
         'holder_sender_priority_accounts':len(holder_focus),'selected_holder_sender_priority_accounts':holder_selected,

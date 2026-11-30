@@ -18,6 +18,7 @@ from continuation_shadow import capture,require
 from continuation_store import cursor,apply,load,next_target
 from counterpart_discovery import validate,record_key
 from peer_prefix import load_prefixes,identity
+from peer_activation import load as load_activations
 from master_continuation import load as load_master,messages_from,receipt_proof
 from master_wallet_prefix import acquire as acquire_master_wallets
 from genesis_checkpoint import ANCHOR,checked,signed,validate_master,validate_receipt
@@ -25,7 +26,7 @@ from indexer import digest,integer,publish
 from provider import request,tonapi_request
 from recovery import read
 from signed_block_counterparts import bridges as signed_predecessor_bridges, pending_pages, replay as replay_signed_blocks
-from wallet_history import graph,key,load_wallets,successful,valid_internal
+from wallet_history import graph,key,load_wallets,previous_repair_plan,successful,valid_internal
 
 def add_peers(obs,bases,cursors):
     included=[];conflicts={}
@@ -159,10 +160,11 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
         validate(rec,obs.rows.get(e['transaction']),md)
         proofs[rec['digest']]=rec
     prefixes=load_prefixes(folder/'peer-prefixes',proofs,md)
+    recovered_activations=load_activations(folder/'peer-activations',prefixes,md)
     # All identity-supported complete prefixes are included in the combined
     # replay; only those ending after anchor can use the existing post-anchor
     # cursor without skipping pre-anchor rows. Never shift an old base head.
-    bases={w:s for w,s in prefixes.items() if identity(s)[0] is not None}
+    bases={w:s for w,s in prefixes.items() if identity(s,recovered_activations.get(w))[0] is not None}
     holder_bases,holder_summary=holder_discovery(store,folder,md,target,set(states)|set(bases),center,alternate,
                                                  limit=0 if replay_only else 3)
     # Separate cursor namespace preserves the immutable base digest if a
@@ -211,6 +213,11 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
         'master': (master_bases, master_wallet_cursors, master_wallet_dir, folder/'master-wallet-cursor-pending.json'),
     }
     queues, failures_by_source = {}, {}
+    previous_plan = previous_repair_plan(store,md)
+    peer_weights = Counter()
+    if previous_plan and previous_plan['target_timestamp']<=target:
+        peer_weights.update(t['peer'] for t in previous_plan['tasks'] if t['route'] in
+                            ('acquire_counterpart_prefix','refresh_peer_prefix'))
     now = int(time.time())
     for name, (base, saved, _, pending) in sources.items():
         old = checked(read(pending)) if pending.exists() else {'master_digest':md,'failures':{}}
@@ -223,7 +230,8 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
             current = saved[wallet] if wallet in saved else cursor(prefix)
             failure_at = failures.get(wallet, {}).get('at', 0)
             if next_target(current, target) is not None and now - failure_at >= 600:
-                priority = (current['tip_reached'], max(current['last_observed_at'], failure_at))
+                priority = (current['tip_reached'], -peer_weights[wallet] if name=='peer' else 0,
+                            max(current['last_observed_at'], failure_at))
                 ready.append((wallet, priority))
         queues[name] = sorted(ready, key=lambda item: (item[1], item[0]))
 
@@ -364,6 +372,7 @@ def run(store,center=request,alternate=tonapi_request,limit=6,seconds=40,*,raw_l
              'unique_normalized_rows':len(obs.rows),'linked_accounts':after['linked_accounts'],
              'counterpart_prefix_extensions':counterpart_extensions,
              'identity_supported_peer_prefixes':len(bases),'included_peer_prefixes':len(included),
+             'peer_activation_states':len(recovered_activations),
              'peer_projection_conflicts':conflicts,'peer_prefixes_before_anchor_not_refreshed':len(bases)-len(live),
              'peer_cursors':len(restored),'peer_cursors_at_target':sum(c['tip_reached'] and c['target']==target for c in restored.values()),
              'peer_cursors_replayed_envelopes':previous_pages,'peer_cursor_new_envelopes':writes['peer'],

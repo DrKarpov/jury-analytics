@@ -176,11 +176,11 @@ def inbound_frontier(states,linked,matched):
                 pending[m['hash']]=m
     return pending
 
-def negative_inbound_hints(store,master_digest):
+def previous_repair_plan(store,master_digest):
     # Previous journal is a scheduling hint, never an accounting fact.
     folder=store/'continuation'/'v1'
     paths=[folder/x for x in ('ledger-repair.json','ledger-status.json','unified-status.json')]
-    if not all(p.exists() for p in paths):return []
+    if not all(p.exists() for p in paths):return None
     repair,ledger,unified=(checked(read(p)) for p in paths)
     if not (repair['master_digest']==ledger['master_digest']==unified['master_digest']==master_digest
             and repair['ledger_digest']==ledger['digest']==unified['ledger_digest']
@@ -188,10 +188,19 @@ def negative_inbound_hints(store,master_digest):
             and repair['target_timestamp']==ledger['target_timestamp']==unified['target_timestamp']
             and repair['anchor']==ANCHOR):
         raise ValueError('journal priority evidence identity mismatch')
+    return repair
+
+
+def negative_inbound_tasks(repair):
+    if repair is None:return []
     negative={x['wallet'] for x in repair['negative_net_accounts']}
     return [x for x in repair['tasks'] if x['kind']=='unpaired_internal_incoming'
             and x['side']=='incoming' and x['wallet'] in negative
             and x.get('negative_running_net_wallet') is True]
+
+
+def negative_inbound_hints(store,master_digest):
+    return negative_inbound_tasks(previous_repair_plan(store,master_digest))
 
 def historic_focus(hints,upstream,options):
     result=defaultdict(int)

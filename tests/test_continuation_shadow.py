@@ -20,6 +20,57 @@ def fixture():
     return state,record,second
 
 class ContinuationTests(unittest.TestCase):
+    def test_batch_supplies_latest_tip_and_leaves_absent_wallet_pending(self):
+        from continuation_shadow import grouped_tips
+
+        other = '0:'+'cd'*32
+        absent = '0:'+'de'*32
+        target = ANCHOR+10
+        rows = [{'account':W, 'lt':'200', 'now':target, 'hash':'11'*32},
+                {'account':other, 'lt':'150', 'now':target, 'hash':'22'*32},
+                {'account':W, 'lt':'145', 'now':target-1, 'hash':'33'*32}]
+        def center(endpoint, params):
+            self.assertEqual(endpoint, 'transactions')
+            self.assertEqual(params['account'], [W, other, absent])
+            self.assertEqual((params['sort'], params['end_utime']), ('desc', target))
+            return {'transactions': rows}
+
+        self.assertEqual(grouped_tips(center, [W, other, absent], target),
+                         {W:{'transactions':[rows[0]]}, other:{'transactions':[rows[1]]}})
+        rows[0]['now'] = target+1
+        with self.assertRaisesRegex(ValueError, 'outside request'):
+            grouped_tips(center, [W, other, absent], target)
+        rows[0]['now'] = target
+        rows.reverse()
+        with self.assertRaisesRegex(ValueError, 'order'):
+            grouped_tips(center, [W, other, absent], target)
+
+    def test_direct_tip_reuses_compared_rows_and_checks_state_continuity(self):
+        state, _, second = fixture()
+        primary = {**second, 'prev_trans_lt': '1', 'prev_trans_hash': state['prior'][1]}
+        def center(endpoint, params):
+            self.assertEqual(params['sort'], 'desc')
+            return {'transactions': [primary]}
+        def alternate(endpoint, params):
+            self.assertEqual(params['sort_order'], 'desc')
+            return {'transactions': [second]}
+
+        def compare(c, a, wallet):
+            return a
+
+        with patch('continuation_shadow.compare', side_effect=compare):
+            record, rows, complete = capture(W, state, 'master', ANCHOR+10, center, alternate)
+            self.assertEqual((rows, complete), ([second], True))
+            self.assertEqual(replay(record, state, 'master', ANCHOR+10, W), ([second], True))
+            def unexpected_primary_query(*args):
+                self.fail('An available grouped tip should avoid repeating the query')
+            grouped, _, _ = capture(W, state, 'master', ANCHOR+10, unexpected_primary_query, alternate,
+                                   center_tip={'transactions':[primary]})
+            self.assertEqual(grouped, record)
+            bad_state = {**state, 'prior': (*state['prior'][:2], '00'*32)}
+            with self.assertRaisesRegex(ValueError, 'state hash gap'):
+                capture(W, bad_state, 'master', ANCHOR+10, center, alternate)
+
     def test_replay_continues_exact_chain(self):
         state,record,second=fixture()
         with patch('continuation_shadow.compare',side_effect=lambda c,a,w:c):

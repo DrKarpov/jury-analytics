@@ -91,10 +91,14 @@ def inspect_account(raw, boundary, wallet, tip):
         require(len(contents.bits) == 2 and len(contents.refs) == 2, 'unsupported JURY master data')
         return {**result, 'supply_raw':str(supply)}
 
+    return {**result, **wallet_data(wallet,state,contents)}
+
+
+def wallet_data(wallet,state,contents):
     require(state['code_hash'] == WALLET_CODE and state['fixed_prefix_length'] in (0, 8),
             'unsupported JURY wallet version')
     balance, owner, master = contents.coins(), contents.address(), contents.address()
     require(master == TOKEN and owner and owner_prefix_matches(owner, wallet, state['fixed_prefix_length']),
             'JURY wallet owner or master differs')
     require(len(contents.bits) == 32 and not contents.refs, 'unsupported JURY wallet data')
-    return {**result, 'balance_raw':str(balance), 'owner':owner, 'master':master}
+    return {'balance_raw':str(balance), 'owner':owner, 'master':master}
