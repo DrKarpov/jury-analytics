@@ -115,7 +115,7 @@ def prefix(data):
         return str(wc)+':'+f'{int(v[11:],2):064x}'
     return address_at(4),address_at(271),bits[538:]
 
-def inspect_record(record,proof):
+def inspect_record(record,proof,*,historical_code=None):
     c=record['raw']['center']['transactions'][0];a=record['raw']['alternate']
     cm=c['in_msg'];am=a['in_msg']
     ci=cm.get('init_state');ai=am.get('init')
@@ -127,7 +127,11 @@ def inspect_record(record,proof):
     require((ch,cc,cd['hash'])==(ah,ac,ad['hash']),'provider StateInit mismatch')
     require(ci.get('hash') and hash_id(ci['hash'])==wrapper,'provider declared StateInit hash mismatch')
     require(deployment_address_matches(wrapper,proof['wallet'],depth),'StateInit deployment suffix does not match recipient address')
-    require(cc==hash_id(c['account_state_after']['code_hash']),'historical code differs from StateInit')
+    observed_code = c['account_state_after']['code_hash']
+    if observed_code is not None or historical_code is None:
+        require(cc==hash_id(observed_code),'historical code differs from StateInit')
+    if historical_code is not None:
+        require(cc==historical_code,'recovered code differs from StateInit')
     owner,master,tail=prefix(cd)
     require(master==TOKEN,'initial data master differs from JURY')
     require(owner_prefix_matches(owner,proof['wallet'],depth),'JURY owner shard prefix differs')

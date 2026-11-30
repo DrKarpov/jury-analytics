@@ -16,6 +16,11 @@ on:
       - 'scripts/continuation_store.py'
       - 'scripts/counterpart_discovery.py'
       - 'scripts/peer_prefix.py'
+      - 'scripts/peer_activation.py'
+      - 'scripts/wallet_stateinit.py'
+      - 'scripts/boundary_account_state.py'
+      - 'scripts/capture_wallet_intermediate.py'
+      - 'scripts/replay_wallet_intermediate.cjs'
       - 'scripts/master_continuation.py'
       - 'scripts/master_wallet_prefix.py'
       - 'tests/test_master_wallet_prefix.py'
@@ -34,7 +39,6 @@ on:
       - 'tests/test_dex_settlement.py'
       - 'tests/fixtures/toncenter-dex-transactions.json.gz'
       - 'scripts/raw_trace.py'
-      - 'scripts/wallet_stateinit.py'
       - 'tests/fixtures/tonapi-economic-traces.json.gz'
       - 'tests/test_direct_transfer_adapter.py'
       - 'tests/test_economic_bridge.py'
@@ -56,6 +60,8 @@ on:
       - 'tests/test_unified_shadow.py'
       - 'tests/test_master_continuation.py'
       - 'tests/test_peer_prefix.py'
+      - 'tests/test_peer_activation.py'
+      - 'tests/fixtures/peer-activation-preimage.json.gz'
       - 'tests/test_counterpart_discovery.py'
       - 'tests/test_continuation_store.py'
       - '.github/workflows/recovery.yml'
@@ -183,6 +189,7 @@ jobs:
           python3 -m unittest discover -s source/tests -p 'test_*continuation*.py' -v
           python3 -m unittest discover -s source/tests -p test_counterpart_discovery.py -v
           python3 -m unittest discover -s source/tests -p test_peer_prefix.py -v
+          python3 -m unittest discover -s source/tests -p test_peer_activation.py -v
           python3 -m unittest discover -s source/tests -p test_unified_shadow.py -v
           python3 -m unittest discover -s source/tests -p test_master_wallet_prefix.py -v
           python3 -m unittest discover -s source/tests -p test_delivery_journal.py -v
@@ -198,8 +205,8 @@ jobs:
           python3 -m unittest discover -s source/tests -p test_signed_block_predecessors.py -v
           evidence=store/continuation/v1/signed-blocks
           signed_args=()
+          npm ci --prefix source/tools/ton-proof --ignore-scripts --no-audit --no-fund
           if test -d "$evidence"; then
-            npm ci --prefix source/tools/ton-proof --ignore-scripts --no-audit --no-fund
             signed_args=(--signed-blocks "$evidence/anchor" "$evidence/archive")
           fi
           python3 -u source/scripts/live_pipeline.py --store store --report pipeline-report/status.json "${signed_args[@]}"

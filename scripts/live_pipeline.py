@@ -17,8 +17,8 @@ STAGES=(
      'status.json',('accounts','status.json','frontier.json','pending.json'),('pending_failure_accounts',)),
     ('counterparts','counterpart_discovery.py',('--limit','40','--seconds','80'),110,
      'counterpart-status.json',('counterparts','counterpart-status.json','counterpart-pending.json'),('pending_failure_edges',)),
-    ('peer_prefixes','peer_prefix.py',('--limit','8','--seconds','55'),80,
-     'peer-status.json',('peer-prefixes','peer-status.json','peer-pending.json'),('pending_failure_peers',)),
+    ('peer_prefixes','peer_prefix.py',('--limit','8','--seconds','55','--activation-seconds','35'),110,
+     'peer-status.json',('peer-prefixes','peer-activations','peer-status.json','peer-pending.json'),('pending_failure_peers',)),
     ('master','master_continuation.py',('--seconds','55'),80,
      'master/status.json',('master',),('pending_receipts',)),
     ('unified','unified_shadow.py',('--limit','6','--seconds','40','--raw-limit','20'),185,
@@ -43,6 +43,8 @@ def validate_status(name,status,target,master_digest,completed):
     if name=='unified':
         require(status['historical_and_regular_matched_deliveries']==completed['accounts']['combined_matched_deliveries'],'unified account count mismatch')
         require(status['master_target_reached']==completed['master']['target_reached'],'unified master target mismatch')
+        require(status.get('peer_activation_states',0)==completed['peer_prefixes'].get('activation_recovery',{}).get('verified',0),
+                'unified peer activation evidence census mismatch')
     if name!='counterparts':
         require(status.get('cold_replay_equal') is True,'stage replay not confirmed')
     return status
@@ -115,6 +117,8 @@ def classify(name,status,failures):
     reasons={k:status[k] for k in failures if status.get(k)}
     if status.get('stop_reason'):reasons['stop_reason']=status['stop_reason']
     if status.get('capture_failure'):reasons['capture_failure']=status['capture_failure']
+    if name=='peer_prefixes' and status.get('activation_recovery',{}).get('failures'):
+        reasons['peer_activation_failures']=status['activation_recovery']['failures']
     if name=='master' and not status['target_reached']:reasons['target_reached']=False
     if name=='unified' and status.get('peer_projection_conflicts'):reasons['peer_projection_conflicts']=status['peer_projection_conflicts']
     master_conflicts = status.get('master_wallet_prefixes', {}).get('projection_conflicts')

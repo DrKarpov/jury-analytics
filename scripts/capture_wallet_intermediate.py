@@ -61,9 +61,12 @@ def config_at(fetch, seqno):
 
 def capture_saved_activation(record, wallet, row, tip_digest, master_digest, alternate, legacy):
     validate_saved(record,wallet,row,tip_digest,master_digest)
+    return capture_initial_transaction(wallet,row,record['raw'],record['digest'],alternate,legacy)
+
+
+def capture_initial_transaction(wallet, row, raw, source_digest, alternate, legacy):
     require(row['before'] == 'nonexist' and row['previous_tx'] is None and row['previous_lt'] == 0,
             'saved activation requires a preceding account state')
-    raw = record['raw']
     ref = raw['center']['transactions'][0]['block_ref']
     identity = (ref['workchain'],ref['shard'],ref['seqno'])
     require(raw['alternate']['block'] == '('+','.join(map(str,identity))+')',
@@ -74,7 +77,7 @@ def capture_saved_activation(record, wallet, row, tip_digest, master_digest, alt
     return signed({'version':1, 'wallet':wallet, 'target_tx':row['tx'], 'block':header,
                    'config_master_seqno':previous_master, 'config':config, 'initial_account_boc':None,
                    'transactions':[{'row':row, 'boc':original, 'shard_block':ref}],
-                   'source_activation_digest':record['digest']})
+                   'source_activation_digest':source_digest})
 
 
 def capture(wallet, rows, target, center, alternate, legacy):

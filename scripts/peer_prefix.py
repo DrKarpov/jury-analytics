@@ -13,6 +13,7 @@ from continuation_store import load as load_continuations
 from counterpart_discovery import validate,record_key
 from genesis_checkpoint import ANCHOR,checked,signed,validate_master,validate_receipt
 from indexer import digest,integer,publish
+from peer_activation import recover as recover_activations
 from provider import request,tonapi_request,paired
 from recovery import read
 from wallet_history import compare,check_rows,graph,key,load_wallets,successful
@@ -41,12 +42,17 @@ def apply(state,record,proof,md):
     for x,y,row in zip(c,a,rows,strict=True):
         if successful(row) and row['before']!='active' and row['after']=='active':
             obs={'tx':row['tx'],'before':row['before'],'proof':None,'reason':None}
+            observed={'center':{'transactions':[x]},'alternate':y}
             try:
                 require(row['before'] in ('nonexist','uninit') and row['in'] and row['in']['bounced'] is False,
                         'unsupported activation')
-                obs['proof']=inspect_record({'raw':{'center':{'transactions':[x]},'alternate':y}},
+                obs['proof']=inspect_record({'raw':observed},
                        {'wallet':wallet,'message':row['in']['hash'],'recipient_tx':row['tx']})
-            except (ValueError,KeyError,TypeError,AttributeError,IndexError) as e:obs['reason']=str(e)
+            except (ValueError,KeyError,TypeError,AttributeError,IndexError) as e:
+                obs['reason']=str(e)
+                if (row['before']=='nonexist' and row['previous_lt']==0 and row.get('code_after') is None and
+                        row['in'] and row['in']['bounced'] is False and y.get('raw') and x.get('block_ref')):
+                    obs['replay_input']={'row':row,'raw':observed,'page_digest':record['digest']}
             activations.append(obs)
     return {**state,'head':record['digest'],'prior':prior,'pages':state['pages']+1,
             'rows':state['rows']+rows,'complete':complete,'activation_observations':activations}
@@ -62,12 +68,14 @@ def capture(state,proof,md,center,alternate,size=100):
                    'size':size,'raw':{'center':c,'alternate':a}})
     return record,apply(state,record,proof,md)
 
-def identity(state):
+def identity(state,recovered=None):
     a=state['activation_observations']
     if not state['complete']:return None,'prefix_incomplete'
     if len(a)!=1:return None,'activation_count_'+str(len(a))
-    if a[0]['proof'] is None:return None,a[0]['reason']
-    return a[0]['proof'],None
+    initial=a[0]['proof']
+    if initial is None and a[0].get('replay_input') is not None:
+        initial=recovered
+    return (initial,None) if initial is not None else (None,a[0]['reason'])
 
 def load_prefixes(folder,proofs,md):
     result={}
@@ -84,8 +92,10 @@ def load_prefixes(folder,proofs,md):
         result[wallet]=state
     return result
 
-def run(store,center=request,alternate=tonapi_request,limit=8,seconds=55):
+def run(store,center=request,alternate=tonapi_request,limit=8,seconds=55,*,activation_seconds=0):
     require(1<=limit<=30 and 1<=seconds<=180,'invalid peer budget')
+    require(0<=activation_seconds<=90,'invalid peer activation budget')
+    activation_alternate=alternate
     g=store/'genesis'/'v1';master=read(g/'master.json');md=master['digest'];messages=validate_master(master)
     roots=set()
     for p in sorted((g/'receipts').glob('*.json')):
@@ -144,9 +154,11 @@ def run(store,center=request,alternate=tonapi_request,limit=8,seconds=55):
         prefixes[w]=advanced;written+=1;failures.pop(w,None)
     restored=load_prefixes(dest,proofs,md)
     require(restored==prefixes,'peer prefix cold replay mismatch')
+    recovered,activation_status=recover_activations(folder/'peer-activations',restored,md,activation_seconds,
+                                                     {w:len(v) for w,v in candidates.items()},alternate=activation_alternate)
     identities={};reasons=Counter()
     for w,s in restored.items():
-        proof,why=identity(s)
+        proof,why=identity(s,recovered.get(w))
         if proof:identities[w]=proof
         else:reasons[why]+=1
     # Only complete prefixes with initial StateInit proof enter this isolated
@@ -167,6 +179,7 @@ def run(store,center=request,alternate=tonapi_request,limit=8,seconds=55):
              'complete_prefixes':sum(s['complete'] for s in restored.values()),
              'prefix_rows':sum(len(s['rows']) for s in restored.values()),
              'initial_stateinit_matches':len(identities),'identity_unresolved_reasons':dict(reasons),
+             'activation_recovery':activation_status,
              'included_shadow_prefixes':len(included),'projection_conflicts':conflicts,
              'additional_shadow_deliveries':len(current)-len(previous),'projection_digest':digest(after),
              'replayed_pages':previous_pages,'new_pages':written,'attempted_this_run':attempted,
@@ -180,4 +193,5 @@ def run(store,center=request,alternate=tonapi_request,limit=8,seconds=55):
     return summary
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--store',type=Path,required=True);p.add_argument('--limit',type=int,default=8);p.add_argument('--seconds',type=int,default=55);a=p.parse_args();run(a.store,limit=a.limit,seconds=a.seconds)
+    p=argparse.ArgumentParser();p.add_argument('--store',type=Path,required=True);p.add_argument('--limit',type=int,default=8);p.add_argument('--seconds',type=int,default=55)
+    p.add_argument('--activation-seconds',type=int,default=0);a=p.parse_args();run(a.store,limit=a.limit,seconds=a.seconds,activation_seconds=a.activation_seconds)
