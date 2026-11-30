@@ -10,7 +10,7 @@ from pathlib import Path
 from canonical_movements import Observations
 from genesis_checkpoint import ANCHOR,checked,signed,validate_master,validate_receipt
 from indexer import digest,hash_id,integer,publish
-from provider import request,tonapi_request,paired
+from provider import address,request,tonapi_request,paired
 from recovery import read
 from wallet_history import compare,check_rows,graph,load_wallets
 
@@ -42,9 +42,28 @@ def replay(record,state,master_digest,target,wallet):
     if end[0]==tip['lt']:require(rows[-1]==tiprow,'continuation page differs from pinned tip')
     return rows,end[0]==tip['lt']
 
-def capture(wallet,state,master_digest,target,center,alternate,size=100):
+def grouped_tips(center, wallets, target):
+    """Take the latest row for each represented wallet at one cutoff."""
+    requested = set(wallets)
+    limit = 64
+    rows = center('transactions', {'account':wallets, 'sort':'desc', 'limit':limit, 'end_utime':target})['transactions']
+    require(isinstance(rows,list) and len(rows)<=limit,'invalid continuation tip batch size')
+    tips = {}
+    previous_lt = None
+    for row in rows:
+        wallet, lt = address(row['account']), integer(row['lt'])
+        require(wallet in requested and 0<integer(row['now'])<=target,'continuation tip batch row outside request')
+        require(lt>0 and (previous_lt is None or lt<=previous_lt),'continuation tip batch order differs')
+        previous_lt = lt
+        best = tips.setdefault(wallet,{'transactions':[row]})['transactions'][0]
+        require(integer(best['lt'])!=lt or hash_id(best['hash'])==hash_id(row['hash']),
+                'conflicting continuation tips at one LT')
+    return tips
+
+
+def capture(wallet,state,master_digest,target,center,alternate,size=100,*,center_tip=None):
     endpoint=f'blockchain/accounts/{wallet}/transactions'
-    c=center('transactions',{'account':wallet,'sort':'desc','limit':1,'end_utime':target})
+    c=center_tip if center_tip is not None else center('transactions',{'account':wallet,'sort':'desc','limit':1,'end_utime':target})
     require(len(c['transactions'])==1,'no unique continuation tip')
     tip=c['transactions'][0]
     lt=integer(tip['lt'])

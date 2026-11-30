@@ -13,7 +13,7 @@ from recovery import read
 HERE=Path(__file__).resolve().parent
 # Each stage has a bounded provider budget and an independent wall timeout.
 STAGES=(
-    ('accounts','continuation_store.py',('--limit','12','--seconds','90'),125,
+    ('accounts','continuation_store.py',('--limit','20','--seconds','90'),125,
      'status.json',('accounts','status.json','frontier.json','pending.json'),('pending_failure_accounts',)),
     ('counterparts','counterpart_discovery.py',('--limit','40','--seconds','80'),110,
      'counterpart-status.json',('counterparts','counterpart-status.json','counterpart-pending.json'),('pending_failure_edges',)),
