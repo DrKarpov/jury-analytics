@@ -1,1 +1,1 @@
-{"attempted":1200,"candidate_digest":"7cd7b398c0b86bca5b6e95db19b74995e52c676fe4fc1b73e82ecd92bba660f7","matched":1011,"mismatch":189,"scope":"seed discovered traces only; not global completeness","status":"partial","total_traces":13542,"unavailable":0}
+{"attempted":1225,"candidate_digest":"7cd7b398c0b86bca5b6e95db19b74995e52c676fe4fc1b73e82ecd92bba660f7","matched":1032,"mismatch":193,"scope":"seed discovered traces only; not global completeness","status":"partial","total_traces":13542,"unavailable":0}
